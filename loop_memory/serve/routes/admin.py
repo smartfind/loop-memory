@@ -855,6 +855,66 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None) 
         return {"token": new_token, "rotated": True, "ok": True}
 
 
+    # ---- Allowed hosts (audit 2026-11-30, loop-memory 0.4.24) ----
+    # The host guard refuses a request that arrives under a host this
+    # machine does not own (the DNS-rebinding defence).  An operator
+    # who puts the API behind a reverse proxy that forwards its own
+    # domain needs to allow that name explicitly -- this is the
+    # escape hatch.
+    @app.get("/api/admin/allowed-hosts")
+    def allowed_hosts_get():
+        """Show the extra host names the operator allowed, plus the
+        names this machine answers to on its own."""
+        from ...security.hostguard import machine_host_names
+
+        cfg = store.get_setting("loop_memory_allowed_hosts")
+        allowed = [str(x) for x in cfg] if isinstance(cfg, (list, tuple)) else (
+            [cfg] if isinstance(cfg, str) else []
+        )
+        return {
+            "allowed_hosts": allowed,
+            "machine_hosts": sorted(machine_host_names()),
+            "note": (
+                "the host guard refuses any request whose Host header names "
+                "a public domain name that is not one of machine_hosts; add "
+                "an entry here only for a proxy that forwards its own domain"
+            ),
+        }
+
+    @app.put("/api/admin/allowed-hosts")
+    def allowed_hosts_put(body: dict | None = None):
+        """Replace the extra host names the operator allows.
+
+        Body: ``{"allowed_hosts": ["mem.example.com"]}``.  An empty
+        list restores the default (this machine only).  Names are
+        compared case-insensitively and without their port.
+        """
+        from ...security.hostguard import split_host_port
+
+        body = body or {}
+        raw = body.get("allowed_hosts")
+        if raw is None:
+            raw = []
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, (list, tuple)):
+            raise HTTPException(400, "allowed_hosts must be a list of names")
+        cleaned: list[str] = []
+        for item in raw:
+            name, _port = split_host_port(str(item))
+            if not name:
+                continue
+            if name not in cleaned:
+                cleaned.append(name)
+        store.set_setting("loop_memory_allowed_hosts", cleaned)
+        return {"allowed_hosts": cleaned}
+
+    @app.delete("/api/admin/allowed-hosts")
+    def allowed_hosts_delete():
+        """Restore the default: only the names this machine owns."""
+        store.set_setting("loop_memory_allowed_hosts", [])
+        return {"allowed_hosts": []}
+
     @app.post("/api/admin/llm/test")
     async def llm_test_route(body: dict | None = None):
         """Smoke-test the LLM provider without writing to the store.

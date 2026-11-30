@@ -17,6 +17,13 @@ appropriate 4xx/5xx status.
 - Scores are floats in `[0, 1]` unless otherwise noted.
 - `POST` endpoints that mutate state return the updated object; `DELETE`
   returns `{"ok": true}`.
+- `agent_id` / `user_id` are **absent** or **explicitly empty**, and the two
+  are not the same (since 0.4.24). An **absent** namespace means the
+  caller's own session namespace (the SDK's default `agent_id`, the MCP
+  server's `LOOP_MEMORY_AGENT_ID`); an **explicitly empty** one — `""` or
+  whitespace — means the **global** namespace, on every surface. A memory
+  written into the global namespace can be addressed by `external_id` like
+  any other. See [`docs/namespace-isolation.md`](namespace-isolation.md).
 
 ## Read surface
 
@@ -152,6 +159,55 @@ for the full design; the route table is:
 The graph, cognitive, export/import, fork, SDK, CLI, and MCP details are
 documented in [`docs/universal-agent-memory.md`](universal-agent-memory.md).
 
+## The host guard (0.4.24)
+
+`loop-memory serve` binds to `127.0.0.1`, which used to read as "only
+this machine can reach it". A remote website can reach it anyway: point
+an attacker-owned domain at `127.0.0.1` (**DNS rebinding**) and the
+browser sends
+
+```
+Host: evil.example.com:7767
+Origin: http://evil.example.com:7767
+```
+
+which the CSRF guard read as a same-origin request. The read leg was the
+damaging one — the CSRF guard only ran on state-changing methods and
+`GET /api/memories` is a *public* path, so a rebound `GET` exfiltrated
+the whole store even with an auth token configured.
+
+Since 0.4.24 a middleware answers a request **only** when its `Host`
+header names this machine:
+
+* `localhost` and `*.localhost`;
+* the loopback and unspecified addresses (`127.0.0.1`, `::1`, `0.0.0.0`, `::`);
+* this machine's own names — the hostname, the short name, the FQDN and
+  every address `getaddrinfo()` reports for them;
+* any name the operator added to `loop_memory_allowed_hosts`.
+
+Anything else — in particular **any public domain name** — is refused
+with `403` and a `{"error": "Host not allowed", "detail": …}` body
+*before* it reaches a route, a static asset or the CSRF guard. The
+refusal carries the same security headers as a normal response.
+
+A request that arrives under an unknown **single-label** name (no dot)
+is accepted from a non-browser client — a command-line tool may
+legitimately use a short name — and refused from a browser (one that
+carries `Sec-Fetch-*`).
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/admin/allowed-hosts` | Show the extra allowed names plus the names this machine answers to on its own |
+| PUT | `/api/admin/allowed-hosts` | Replace the extra allowed names. Body: `{"allowed_hosts": ["mem.example.com"]}` — ports are stripped, names are lower-cased. An empty list restores the default (this machine only). |
+| DELETE | `/api/admin/allowed-hosts` | Restore the default: only the names this machine owns |
+
+Add an entry only for a **reverse proxy that forwards its own domain** —
+the proxy then has to send the original `Host`, or the request is
+refused. `loop-memory doctor` gained a `host_guard` check that reports
+the active allow-list.
+
+---
+
 ## Versioning & stability
 
 - The `/api/*` namespace is considered stable for the `0.x` series. Breaking
@@ -192,4 +248,6 @@ would replay the `Authorization` header, are refused as well.
 
 The full contract, including the `allow_insecure=True` /
 `LOOP_MEMORY_ALLOW_INSECURE=1` opt-in for private tunnels, is in
-[docs/transport-security.md](./transport-security.md).
+[docs/transport-security.md](./transport-security.md). The host guard —
+which decides *who may reach the API at all* — is in
+[SECURITY.md](../SECURITY.md) and in `docs/api.md` above.

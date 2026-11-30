@@ -144,7 +144,20 @@ LOOP_MEMORY_AGENT_ID=codex loop-memory mcp
 
 The `recall` tool then answers from that namespace. The tool also
 accepts explicit `agent_id` / `user_id` arguments, which override the
-environment; an empty string means "no restriction".
+environment; an empty string means "no restriction" on a **read**.
+
+On a **write** the same spelling names the global namespace, and an
+**absent** argument means the session's own namespace — so
+`remember`/`forget`/`feedback` all address the same thing unless the
+caller says otherwise:
+
+```jsonc
+// the session's own namespace (LOOP_MEMORY_AGENT_ID)
+{"text": "the deploy pipeline uses blue/green", "external_id": "deploy-1"}
+
+// the global namespace, shared by every caller
+{"text": "the deploy pipeline uses blue/green", "external_id": "deploy-1", "agent_id": ""}
+```
 
 ### CLI
 
@@ -158,7 +171,7 @@ loop-memory recall "deploy pipeline" --user-id alice
 ## The one deliberate loose end
 
 An **explicitly empty** namespace (`agent_id=""`) means "no
-restriction" rather than "match nothing".
+restriction" rather than "match nothing" on the **read** side.
 
 This is a conscious choice. Upstream projects that added hard
 tenancy this week went the other way: `plastic-labs/honcho` v3.6.0
@@ -172,6 +185,11 @@ hatch is kept — but it is explicit, documented, and never the
 default. A future strict mode (fail-closed on an empty namespace) is
 the obvious next step if Loop Memory grows into a shared deployment.
 
+Since **0.4.24** the same spelling also has a *defined* meaning on
+the write side: an explicitly empty namespace names the **global**
+namespace, on every surface. See [the namespace rule](#the-namespace-rule-audit-2026-11-30-loop-memory-0424)
+below.
+
 ---
 
 ## What this does **not** change
@@ -180,6 +198,11 @@ the obvious next step if Loop Memory grows into a shared deployment.
 semantics: `agent_id=x` returns only the rows whose `agent_id` is
 exactly `x`, and global rows are excluded. That endpoint has always
 behaved that way and 0.4.22 leaves it alone.
+
+Since **0.4.24** the one exception is an *empty* namespace on that
+endpoint: `agent_id=` names the global namespace, so it returns the
+rows whose `agent_id` is `NULL` (plus the rows an older release
+stored with a literal empty string — see the namespace rule below).
 
 Recall is deliberately more forgiving, because the global rows are
 the ones the ingest pipeline writes.
@@ -286,6 +309,90 @@ in place — in the global namespace too.
 
 ---
 
+## The namespace rule (audit 2026-11-30, loop-memory 0.4.24)
+
+0.4.22 made the namespace a **read** guarantee and 0.4.23 a **write**
+guarantee. 0.4.24 closes the last gap: the *spelling* of a namespace
+means the same thing on every surface, and the global namespace is a
+first-class namespace you can address.
+
+### The rule
+
+> A namespace is written **absent** or **explicitly empty** — and the
+> two are not the same.
+
+| argument | meaning | where the session identity comes from |
+| --- | --- | --- |
+| **absent** | the surface's own session identity | the SDK's `agent_id=` default; the MCP server's `LOOP_MEMORY_AGENT_ID` / `LOOP_MEMORY_USER_ID` |
+| **explicitly empty** (`""` or whitespace) | the **global** namespace | — |
+
+The store normalises the namespace on the way in, so `None` and `""`
+are the *same* namespace (a `NULL` `agent_id`), and a whitespace-only
+name is normalised away too — it is not a name anybody can address,
+so keeping it would create another invisible namespace.
+
+### What was broken
+
+The escape hatch the README documents — *"pass `agent_id=""` to write
+into the global namespace"* — meant three different things:
+
+| surface | before 0.4.24 | where the row landed |
+| --- | --- | --- |
+| SDK store client, SDK HTTP client, REST route | stored the literal empty string as a namespace **name** | a namespace nobody could address — a dead letter box: another agent asking for its own namespace never saw it, and the writer could not find it again by `external_id` |
+| MCP `remember` | `arguments.get("agent_id") or ctx` | the **session's** private namespace — the caller asked for a shared memory and got a private one |
+| every **read** path | a falsy namespace meant "no restriction" | the global namespace |
+
+So the documented way to write a *shared* memory wrote a *private*
+one on MCP, and wrote an *unreachable* one on the SDK and REST
+surfaces. The only reliable way to lose a memory was to use the
+escape hatch.
+
+### The second defect — the global namespace had no address
+
+`find_memory_by_external_id()` bailed out on a falsy `agent_id` and
+then compared with `=`, and `agent_id IS NULL` is not
+`agent_id = ''`. So a memory written into the global namespace could
+never be found:
+
+* `forget(external_id=...)` silently reported `deleted=0`;
+* `feedback(external_id=...)` silently did nothing;
+* an external system that pushed a memory could never update or
+  delete its own row.
+
+The lookup now normalises the namespace the same way the write side
+does and matches it with a null-safe predicate, so `None` and `""`
+both reach the global namespace.
+
+### The old rows
+
+Rows written **before** 0.4.24 by a caller that used the empty-string
+escape hatch carry a literal `''` in `agent_id`. They were the same
+namespace all along, so they stay addressable: the exact-match
+predicates match `agent_id IS NULL` **or** `agent_id = ''`, and the
+old escape hatch keeps working instead of leaving a second dead
+letter box behind.
+
+### One rule, every surface
+
+| surface | absent | explicitly empty |
+| --- | --- | --- |
+| SDK store client | `agent_id=` / `MemoryClient.memory(store, agent_id=...)` | the global namespace |
+| SDK HTTP client | the client's default `agent_id` | the global namespace |
+| REST route | no session identity — the global namespace | the global namespace |
+| MCP `remember` / `forget` / `feedback` | `LOOP_MEMORY_AGENT_ID` | the global namespace |
+
+The MCP tools keep the two apart deliberately: `remember` with an
+absent `agent_id` writes into the session's own namespace, and
+`forget` with an absent `agent_id` reaches that same namespace — a
+session does not silently delete *shared* memories it did not write.
+To reach the global namespace from MCP, say so explicitly:
+
+```json
+{"external_id": "pref-dark", "agent_id": ""}
+```
+
+---
+
 ## Upstream pattern references
 
 Patterns only — no code was copied.
@@ -299,6 +406,9 @@ Patterns only — no code was copied.
 | `rohitg00/agentmemory` | v0.9.33 (2026-11-09) | "enrichment scoped to the current project" (#1220); "scoped reflection stays in its project" (#1544) |
 | `TencentCloud/TencentDB-Agent-Memory` | v2.0.4 (2026-11-19) | "整理按对话发生的时间排序，后到的更早事实不再覆盖较新的结论" — order the consolidation by when the conversation happened, so a later-arriving earlier fact no longer overwrites a newer conclusion |
 | `thedotmack/claude-mem` | v15.19.0 (2026-11-16) | #6105 — the MCP `save_memory` tool honours the same exclusion rule the HTTP route already honoured: one operation must enforce one rule on every surface |
+| `rohitg00/agentmemory` | v0.9.34 (2026-11-28) | #1846 — "memories saved through a bridge that has its own `AGENT_ID` carry that agent": the identity the caller asked for is the identity the write carries |
+| `CaviraOSS/LongMemory` | v2.0.1 (2026-11-28) | #181 — scope MCP tool calls to the authenticated tenant; #171 — project-level memory isolation |
+| `thedotmack/claude-mem` | v17.1.1 (2026-11-29) | #6545 — mark the handoff *before* the request, so a refused write is not retried into a second one: the same "one operation, one row" invariant the `external_id` tuple enforces |
 
 ---
 
@@ -308,3 +418,5 @@ Patterns only — no code was copied.
 - `docs/architecture.md` — where the predicate sits in the retrieval pipeline
 - `docs/research/2026-11-15.md` — the weekly audit the read-side release came from
 - `docs/research/2026-11-22.md` — the weekly audit the write-side release came from
+- `docs/research/2026-11-30.md` — the weekly audit the one-rule release came from
+- `docs/transport-security.md` — who may talk to the API at all (the host guard, 0.4.24)

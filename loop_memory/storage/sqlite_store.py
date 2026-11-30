@@ -987,6 +987,51 @@ def _parse_okf_scalar(value: str):
 
 
 
+def _normalise_namespace(value) -> str | None:
+    """Normalise an agent / user namespace to ``None`` or a real name.
+
+    Audit 2026-11-30 (loop-memory 0.4.24).  ``None`` means "no
+    namespace" (the global one) and so does an empty or
+    whitespace-only string -- the read side has always treated a falsy
+    namespace as "no restriction at all", so the write side must agree
+    or the two disagree about which namespace a memory belongs to.
+
+    A name that is only whitespace is normalised too: it is not a name
+    anybody can address, so keeping it would create another invisible
+    namespace.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _namespace_filter(column: str, value) -> tuple[str, list]:
+    """Return ``(sql_fragment, params)`` for an *exact* namespace match.
+
+    Audit 2026-11-30 (loop-memory 0.4.24).  ``_scope_clause`` answers
+    "is this row visible to that caller", which is a different
+    question; the exact filters here answer "which rows live in that
+    namespace".  Both have to agree on what the global namespace is.
+
+    The global namespace is ``NULL`` -- that is what the write side
+    now stores.  Rows written *before* this release by a caller that
+    used the documented empty-string escape hatch carry a literal
+    ``''`` instead.  Those rows belong to the same namespace: they
+    were the escape hatch working, and the old exact filters could
+    not reach them, which is how they became a dead letter box.  The
+    predicate therefore matches both spellings, so an old row stays
+    addressable by ``external_id`` and by an exact namespace filter.
+
+    A real namespace name still matches exactly -- one namespace may
+    only ever touch its own rows.
+    """
+    name = _normalise_namespace(value)
+    if name is None:
+        return f"({column} IS NULL OR {column} = '')", []
+    return f"{column} = ?", [name]
+
+
 def _scope_clause(agent_id=None, user_id=None, alias="m"):
     """Return ``(sql_fragment, params)`` restricting ``memories`` rows
     to one agent / user namespace.
@@ -1924,6 +1969,34 @@ class MemoryStore:
         now = time.time()
         ext = (external_id or "").strip() or None
         subj = (subject_key or "").strip() or None
+        # Audit 2026-11-30 (loop-memory 0.4.24): an empty (or
+        # whitespace-only) agent_id / user_id means "not specified" --
+        # the same rule the read side already applies.  ``_scope_clause``
+        # treats a falsy namespace as "no restriction at all", so the
+        # read side always read "" as the *global* namespace.
+        #
+        # The write side did not: it stored the empty string as a
+        # literal namespace of its own.  That namespace is a dead
+        # letter -- every scoped reader filters on
+        # ``agent_id = <something>`` and never matches "", so a
+        # memory written with ``agent_id=""`` was invisible to every
+        # other agent *and* to the writer's own scoped recall.  The
+        # documented escape hatch ("pass agent_id="" for the
+        # explicit escape hatch", README 0.4.22) therefore wrote the
+        # memory into a void instead of into the shared namespace.
+        #
+        # Normalising here -- at the one choke point every write
+        # passes through -- is what makes the rule the same on every
+        # surface (the SDK's store client, the SDK's HTTP client, the
+        # REST route and the MCP tool).
+        #
+        # Upstream pattern reference (no code copied):
+        # thedotmack/claude-mem v15.19.0 (#6105) -- "the MCP
+        # save_memory tool honours the same exclusion rule the HTTP
+        # route already honoured, because *one operation must enforce
+        # one rule on every surface*".
+        agent_id = _normalise_namespace(agent_id)
+        user_id = _normalise_namespace(user_id)
         ts = created_at or now
         uts = updated_at or ts
         tags_json = json.dumps(tags or [])
@@ -2225,12 +2298,17 @@ class MemoryStore:
             placeholders = ",".join("?" for _ in ids)
             clauses.append(f"id IN ({placeholders})")
             params.extend(ids)
+        # Audit 2026-11-30 (loop-memory 0.4.24): an empty namespace
+        # names the global namespace, so it matches the rows with a
+        # NULL agent_id instead of nothing at all.
         if agent_id is not None:
-            clauses.append("agent_id = ?")
-            params.append(agent_id)
+            frag, frag_params = _namespace_filter("agent_id", agent_id)
+            clauses.append(frag)
+            params.extend(frag_params)
         if user_id is not None:
-            clauses.append("user_id = ?")
-            params.append(user_id)
+            frag, frag_params = _namespace_filter("user_id", user_id)
+            clauses.append(frag)
+            params.extend(frag_params)
         if external_id is not None:
             clauses.append("external_id = ?")
             params.append(external_id)
@@ -2323,23 +2401,44 @@ class MemoryStore:
         Returns ``None`` when no row matches. Used by the SDK + REST
         API so external systems can update / delete / feedback on
         memories they pushed without needing the internal row id.
+
+        Audit 2026-11-30 (loop-memory 0.4.24): the global namespace is
+        a namespace like any other.  The lookup used to bail out on a
+        falsy ``agent_id`` and then compare with ``=``, so a memory
+        written into the *global* namespace (a NULL ``agent_id``) could
+        never be found: ``forget()`` silently reported "deleted=0",
+        ``feedback()`` silently did nothing, and an external system
+        could not update its own row.  The namespace is normalised the
+        same way the write side normalises it and matched with
+        ``_namespace_filter``, so ``None`` and ``""`` both address the
+        global namespace -- including the rows an older release stored
+        with a literal empty string.
+
+        Upstream pattern reference (no code copied):
+        thedotmack/claude-mem v15.19.0 (#6105) -- one rule on every
+        surface.
         """
-        if not agent_id or not external_id:
+        agent_id = _normalise_namespace(agent_id)
+        user_id = _normalise_namespace(user_id)
+        ext = (external_id or "").strip()
+        if not ext:
             return None
+        agent_sql, agent_params = _namespace_filter("agent_id", agent_id)
+        user_sql, user_params = _namespace_filter("user_id", user_id)
         with self._conn() as c:
             if user_id is None:
                 row = c.execute(
                     "SELECT * FROM memories "
-                    "WHERE agent_id = ? AND external_id = ? "
+                    f"WHERE {agent_sql} AND external_id = ? "
                     "ORDER BY created_at DESC LIMIT 1",
-                    (agent_id, external_id),
+                    (*agent_params, ext),
                 ).fetchone()
             else:
                 row = c.execute(
                     "SELECT * FROM memories "
-                    "WHERE agent_id = ? AND user_id = ? AND external_id = ? "
+                    f"WHERE {agent_sql} AND {user_sql} AND external_id = ? "
                     "ORDER BY created_at DESC LIMIT 1",
-                    (agent_id, user_id, external_id),
+                    (*agent_params, *user_params, ext),
                 ).fetchone()
         return self._row_to_memory(row) if row else None
 

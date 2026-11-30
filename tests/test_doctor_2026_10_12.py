@@ -1,5 +1,5 @@
-"""Regression tests for ``loop-memory doctor`` -- 11-check store-health
-diagnostic (audit 2026-10-12).
+"""Regression tests for ``loop-memory doctor`` -- 12-check store-health
+diagnostic (audit 2026-10-12; 12 since 0.4.24 added ``host_guard``).
 
 Pattern adopted from ``cortexkit/magic-context doctor`` (MIT, 2026-10-12)
 plus ``dsh-memento`` write-approval-gate.  Stdlib-only -- we re-implement
@@ -9,7 +9,7 @@ on a separate health library.
 Coverage targets:
 - dataclass shape: ``DoctorCheck`` exposes name/status/message/details/fix_hint/auto_fixable
 - status constants: only ``ok/info/warn/error`` accepted
-- each of the 11 checks fires under the expected fixture (positive + negative)
+- each of the 12 checks fires under the expected fixture (positive + negative)
 - ``--fix`` repairs ``audit_triggers`` and reports ok
 - exit code: 0 on clean, 1 on any error
 - JSON output is valid + machine-parseable
@@ -92,18 +92,19 @@ class DoctorDataclassShapeTests(unittest.TestCase):
         self.assertEqual(d["status"], "info")
         self.assertEqual(d["details"], {"k": "v"})
 
-    def test_checks_constant_lists_11_functions(self) -> None:
+    def test_checks_constant_lists_12_functions(self) -> None:
         # The CHECKS list is the canonical "what the doctor does"
-        # surface -- it must have exactly 11 entries (audit 2026-10-12;
-        # 11 since 0.4.21 added ``plaintext_exposure``).
-        self.assertEqual(len(doctor.CHECKS), 11)
+        # surface -- it must have exactly 12 entries (audit 2026-10-12;
+        # 11 since 0.4.21 added ``plaintext_exposure``, 12 since 0.4.24
+        # added ``host_guard``).
+        self.assertEqual(len(doctor.CHECKS), 12)
 
 
 # --------------------------------------------------------------------- per-check
 
 
 class DoctorPerCheckTests(unittest.TestCase):
-    """Each of the 11 checks must run against a real MemoryStore and return a DoctorCheck."""
+    """Each of the 12 checks must run against a real MemoryStore and return a DoctorCheck."""
 
     def setUp(self) -> None:
         self.store, self.tmp = _new_store()
@@ -113,6 +114,19 @@ class DoctorPerCheckTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_check_host_guard_ok(self) -> None:
+        c = doctor._check_host_guard(self.store)
+        self.assertEqual(c.name, "host_guard")
+        self.assertEqual(c.status, doctor.STATUS_OK)
+        self.assertIn("machine_hosts", c.details)
+
+    def test_check_host_guard_reports_extra_allowed_hosts(self) -> None:
+        self.store.set_setting("loop_memory_allowed_hosts", ["mem.example.com"])
+        c = doctor._check_host_guard(self.store)
+        self.assertEqual(c.name, "host_guard")
+        self.assertEqual(c.status, doctor.STATUS_INFO)
+        self.assertEqual(c.details["allowed_hosts"], ["mem.example.com"])
 
     def test_check_db_exists_ok(self) -> None:
         c = doctor._check_db_exists(self.store)
@@ -240,7 +254,7 @@ class DoctorCliTests(unittest.TestCase):
         out = doctor.render_json(checks)
         data = json.loads(out)
         self.assertIsInstance(data, list)
-        self.assertEqual(len(data), 11)
+        self.assertEqual(len(data), 12)
 
     def test_human_output_contains_summary(self) -> None:
         checks = doctor.run_checks(self.store)

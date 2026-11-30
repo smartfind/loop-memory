@@ -78,6 +78,35 @@ def _export_safe_segment(text: str, *, fallback: str = "", kind: str = "line") -
         s = re.sub(r"^#+\s*", "", s).strip()
     return s or fallback
 
+def _apply_security_headers(response):
+    """Attach the standard hardening headers to a response.
+
+    Audit 2026-11-30 (loop-memory 0.4.24): the error paths that
+    short-circuit inside the middleware chain (the 401 and the two
+    403s) never reached the security-header middleware, because it
+    only runs *after* ``call_next`` returns. Those answers therefore
+    went out without ``X-Frame-Options`` and friends. The helper is
+    shared now, so every answer the API gives carries the same set.
+    """
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    # CSP: scripts are self-hosted; Vue's browser compiler requires unsafe-eval.
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "font-src 'self'; "
+        "frame-ancestors 'none'; "
+        "object-src 'none'; "
+        "base-uri 'self';"
+    )
+    return response
+
+
 def _split_think(text: str) -> tuple[str, str]:
     """Pull ``<think>...</think>`` blocks out of an LLM reply.
 
@@ -144,25 +173,7 @@ def create_app(store: MemoryStore, static_dir: Path | None = None, scheduler=Non
     @app.middleware("http")
     async def _security_headers(request, call_next):
         response = await call_next(request)
-        # Security headers on all responses
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
-        # CSP: scripts are self-hosted; Vue's browser compiler requires unsafe-eval.
-        csp = (
-            "default-src 'self'; "
-            "script-src 'self' 'unsafe-eval'; "
-            "style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data:; "
-            "connect-src 'self'; "
-            "font-src 'self'; "
-            "frame-ancestors 'none'; "
-            "object-src 'none'; "
-            "base-uri 'self';"
-        )
-        response.headers["Content-Security-Policy"] = csp
-        return response
+        return _apply_security_headers(response)
 
     # ---- Auth middleware: Bearer token + CSRF ----
     # Reads auth token from settings. Public endpoints (read-only, no auth needed):
@@ -247,6 +258,60 @@ def create_app(store: MemoryStore, static_dir: Path | None = None, scheduler=Non
             response = await call_next(request)
             response.headers.setdefault("Vary", "Origin")
             return response
+        return await call_next(request)
+
+    # ---- Host guard: the DNS-rebinding defence (0.4.24) ----
+    # Starlette runs the *last* registered ``@app.middleware("http")``
+    # outermost, so this one sits just inside the static-cache
+    # middleware and just outside the auth check: a request that
+    # arrives under a host this machine does not own is refused before
+    # it reaches the auth check, the CSRF check, the routes, or any
+    # public path.
+    #
+    # Audit 2026-11-30 (loop-memory 0.4.24).  The CSRF guard below
+    # compares ``Origin`` with ``Host`` -- two headers the *client*
+    # supplies, so a remote website can make them agree.  Under DNS
+    # rebinding (an attacker-owned name pointed at 127.0.0.1) the
+    # browser sends ``Host: evil.example.com:7767`` and
+    # ``Origin: http://evil.example.com:7767``, the CSRF guard sees a
+    # same-origin request and waves it through, and the page reads the
+    # whole memory store.  The read leg was the worst part: the CSRF
+    # guard only ran on state-changing methods and ``GET /api/memories``
+    # is a public path, so the exfiltration worked even with an auth
+    # token configured.
+    #
+    # Upstream pattern reference (no code copied):
+    # ``EverMind-AI/EverOS`` v1.8.0 (2026-11-25) -- "Every route now
+    # refuses a request that carries another site's ``Origin`` or
+    # arrives under a public domain name".
+    @app.middleware("http")
+    async def _host_guard(request, call_next):
+        from fastapi.responses import JSONResponse as _J
+        from ..security.hostguard import host_is_allowed, looks_like_browser_fetch
+
+        raw_host = request.headers.get("Host", "")
+        browser = looks_like_browser_fetch(request.headers)
+        allowed, reason = host_is_allowed(raw_host, (), browser_request=browser)
+        if not allowed:
+            # The operator can allow extra names (a reverse proxy that
+            # forwards its own domain). Only a request we are about to
+            # refuse pays for the settings read.
+            extra: list[str] = []
+            try:
+                cfg = store.get_setting("loop_memory_allowed_hosts")
+            except Exception:
+                cfg = None
+            if isinstance(cfg, (list, tuple)):
+                extra = [str(item) for item in cfg]
+            elif isinstance(cfg, str):
+                extra = [cfg]
+            allowed, reason = host_is_allowed(raw_host, extra, browser_request=browser)
+        if not allowed:
+            response = _J(
+                {"error": "Host not allowed", "detail": reason},
+                status_code=403,
+            )
+            return _apply_security_headers(response)
         return await call_next(request)
 
     @app.middleware("http")

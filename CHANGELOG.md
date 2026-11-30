@@ -1,3 +1,132 @@
+## [0.4.24] - 2026-11-30
+
+### fix
+
+- **The API answers only for a host this machine owns.** `loop-memory
+  serve` binds to `127.0.0.1`, which used to read as "only this
+  machine can reach it". A remote website can reach it anyway: point
+  an attacker-owned domain at `127.0.0.1` (**DNS rebinding**) and the
+  browser sends
+
+  ```
+  Host: evil.example.com:7767
+  Origin: http://evil.example.com:7767
+  ```
+
+  Loop Memory's CSRF guard compared `Origin` with `Host`. Both come
+  from the client, so the guard read the request as same-origin and
+  let it through. The **read** leg was the damaging one: the CSRF
+  guard only ever ran on state-changing methods, and
+  `GET /api/memories` is a *public* path — so a rebound `GET`
+  exfiltrated the whole store **even with a bearer token
+  configured**. Reproduced before the fix (`curl -H "Host:
+  evil.example.com" -H "Origin: http://evil.example.com"` → **200**;
+  `GET /api/memories` → **200** with the memory text).
+
+  A host guard now answers a request only when its `Host` header
+  names this machine — `localhost` / `*.localhost`, the loopback and
+  unspecified addresses, the host's own names (hostname, short name,
+  FQDN and the addresses `getaddrinfo()` reports for them), or a name
+  the operator added explicitly. Anything else, in particular **any
+  public domain name**, is refused with `403` and a security header
+  *before* it reaches a route, a static asset or the CSRF check. The
+  security headers were extracted into a shared helper at the same
+  time, because the 401 / 403 early-exit paths used to answer
+  without them.
+
+  Upstream pattern reference (no code copied):
+  `EverMind-AI/EverOS` v1.8.0 (2026-11-25) — "Every route now
+  refuses a request that carries another site's `Origin` **or arrives
+  under a public domain name**".
+
+- **One namespace rule on every surface.** The escape hatch the README
+  documents — *"pass `agent_id=""` to write into the global
+  namespace"* — meant three different things:
+
+  | surface | before 0.4.24 | where the row landed |
+  | --- | --- | --- |
+  | SDK store client, SDK HTTP client, REST route | stored the literal empty string as a namespace **name** | a namespace nobody could address — a dead letter box: another agent asking for its own namespace never saw it, and the writer could not find it again by `external_id` |
+  | MCP `remember` | `arguments.get("agent_id") or ctx` | the **session's** private namespace — the caller asked for a shared memory and got a private one |
+  | every **read** path | a falsy namespace meant "no restriction" | the global namespace |
+
+  So the documented way to write a *shared* memory wrote a *private*
+  one on MCP, and an *unreachable* one on the SDK and REST surfaces.
+  The rule is now identical everywhere:
+
+  * the argument is **absent** → the surface's own session identity
+    (the SDK's `agent_id=` default, the MCP server's
+    `LOOP_MEMORY_AGENT_ID` / `LOOP_MEMORY_USER_ID`);
+  * the argument is **explicitly empty** (`""` or whitespace) → the
+    **global** namespace;
+  * the store normalises the namespace on the way in, so `None` and
+    `""` are the same namespace and no invisible namespace can be
+    created.
+
+  Upstream pattern reference (no code copied):
+  `rohitg00/agentmemory` v0.9.34 (2026-11-28) — "On a shared server,
+  memories saved through a bridge that has its own `AGENT_ID` **carry
+  that agent**": the identity the caller asked for is the identity
+  the write carries.
+
+- **The global namespace is addressable by `external_id` too.**
+  `find_memory_by_external_id()` bailed out on a falsy `agent_id` and
+  then compared with `=`, and `agent_id IS NULL` is not
+  `agent_id = ''`. A memory written into the global namespace could
+  therefore never be found: `forget(external_id=...)` silently
+  reported `deleted=0`, `feedback(external_id=...)` silently did
+  nothing, and an external system that pushed a memory could never
+  update or delete its own row. The lookup now normalises the
+  namespace the same way the write side does and matches it with a
+  null-safe predicate. The rows an older release stored with a literal
+  empty string stay addressable too — they were the same namespace
+  all along, and leaving them behind would have created a second dead
+  letter box.
+
+### feature
+
+- **`GET` / `PUT` / `DELETE /api/admin/allowed-hosts`** manage the
+  extra host names the operator allows (for a reverse proxy that
+  forwards its own domain). `GET` also reports the names this
+  machine answers to on its own. Names are compared without their
+  port and case-insensitively.
+- **`loop-memory doctor` gained a `host_guard` check** (the twelfth
+  check). It reports the active allow-list and the machine's own
+  names.
+
+### test
+
+- 60 new regression cases in `tests/test_dns_rebinding_2026_11_30.py`
+  (33) and `tests/test_namespace_surfaces_2026_11_30.py` (27), plus 2
+  new cases for the `host_guard` doctor check. **16 of the namespace
+  cases fail against 0.4.23** and **7 of the host-guard cases fail
+  against the unpatched `serve/app.py`**, so they pin the defects
+  rather than the implementation. They cover: the `Host` header in
+  all three shapes, the guard policy per host class, browser-fetch
+  detection, the rebind against the real routes (read *and* write
+  leg, with and without an auth token), the namespace rule on all
+  four write surfaces, the absence-vs-empty distinction on the MCP
+  tools, and the `external_id` addressing of a global row through the
+  SDK (in-process and HTTP), the REST routes and MCP. Suite at
+  **1168 passed / 4 skipped**.
+
+### doc
+
+- `docs/api.md` — a new *host guard* section with the policy table
+  and the three `allowed-hosts` routes; the conventions now state
+  that an absent and an explicitly empty namespace are not the same.
+- `docs/namespace-isolation.md` — a new *namespace rule* section: the
+  rule, the per-surface table of what was broken, the `external_id`
+  addressing of the global namespace, the old rows, and the
+  absent-vs-empty matrix.
+- `docs/architecture.md` — the host-guard middleware and its position
+  in the request lifecycle, and the namespace normalisation.
+- `SECURITY.md` — a new *DNS rebinding* section with the attack, the
+  fix and the residual risk.
+- `docs/research/2026-11-30.md` — the weekly audit this release came
+  from: 93 releases across 15 of the 32 watched repositories, the
+  release bodies read in full, and the adopt / defer / reject
+  decisions.
+
 ## [0.4.23] - 2026-11-22
 
 ### fix

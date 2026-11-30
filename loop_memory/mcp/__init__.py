@@ -63,6 +63,39 @@ def _agent_context() -> tuple[str | None, str | None]:
     )
 
 
+def _ns_arg(arguments: dict[str, Any], ctx: str | None, name: str) -> str | None:
+    """Resolve an ``agent_id`` / ``user_id`` argument for a tool call.
+
+    Audit 2026-11-30 (loop-memory 0.4.24).  The read tools already
+    draw a line between the two ways a namespace can be given:
+
+    * the argument is **absent** -- fall back to the session identity
+      from ``LOOP_MEMORY_AGENT_ID`` / ``LOOP_MEMORY_USER_ID``;
+    * the argument is **explicitly empty** -- "no namespace", which
+      for a read means "no restriction" and for a write means the
+      *global* namespace.
+
+    The write tools used ``arguments.get(name) or ctx``, which
+    conflated the two: ``remember(agent_id="")`` fell back to the
+    session's own private namespace instead of writing the shared
+    one, so a caller that asked for the global namespace got a
+    private memory.  The SDK and the REST route, which normalise the
+    empty string to the global namespace, disagreed with it.
+
+    Upstream pattern reference (no code copied):
+    thedotmack/claude-mem v15.19.0 (#6105) -- "one operation must
+    enforce one rule on every surface".
+
+    rohitg00/agentmemory v0.9.34 (#1846) -- "memories saved through a
+    bridge that has its own AGENT_ID carry that agent": the identity
+    the caller asked for is the identity the write carries.
+    """
+    if name not in arguments or arguments.get(name) is None:
+        return ctx
+    value = str(arguments.get(name) or "").strip()
+    return value or None
+
+
 def _clip(text: str, n: int) -> str:
     t = (text or "").strip()
     if len(t) <= n:
@@ -328,9 +361,12 @@ def tool_remember(arguments: dict[str, Any]) -> list[dict[str, Any]]:
     ext = arguments.get("external_id")
     if ext is not None:
         ext = str(ext).strip() or None
-    agent_id, user_id = _agent_context()
-    agent_id = arguments.get("agent_id") or agent_id
-    user_id = arguments.get("user_id") or user_id
+    ctx_agent, ctx_user = _agent_context()
+    # Audit 2026-11-30 (loop-memory 0.4.24): an absent argument falls
+    # back to the session identity, an explicitly empty one means the
+    # global namespace.
+    agent_id = _ns_arg(arguments, ctx_agent, "agent_id")
+    user_id = _ns_arg(arguments, ctx_user, "user_id")
     session_id = arguments.get("session_id")
     source = arguments.get("source")
     try:
@@ -367,13 +403,16 @@ def tool_forget(arguments: dict[str, Any]) -> list[dict[str, Any]]:
         ext = str(ext).strip() or None
     if not mid and not ext:
         return [_err("forget() needs 'id' or 'external_id'")]
-    agent_id, user_id = _agent_context()
-    agent_id = arguments.get("agent_id") or agent_id
-    user_id = arguments.get("user_id") or user_id
+    ctx_agent, ctx_user = _agent_context()
+    # Audit 2026-11-30 (loop-memory 0.4.24): the same absent-vs-empty
+    # rule the write tools use, so a lookup addresses the namespace
+    # the caller means.
+    agent_id = _ns_arg(arguments, ctx_agent, "agent_id")
+    user_id = _ns_arg(arguments, ctx_user, "user_id")
     store = _store()
     if not mid and ext:
         row = store.find_memory_by_external_id(
-            agent_id or "", ext, user_id=user_id,
+            agent_id, ext, user_id=user_id,
         )
         if row is None:
             return [_text(f"No memory matches external_id={ext!r} for this agent.")]
@@ -397,13 +436,16 @@ def tool_feedback(arguments: dict[str, Any]) -> list[dict[str, Any]]:
         ext = str(ext).strip() or None
     if not mid and not ext:
         return [_err("feedback() needs 'id' or 'external_id'")]
-    agent_id, user_id = _agent_context()
-    agent_id = arguments.get("agent_id") or agent_id
-    user_id = arguments.get("user_id") or user_id
+    ctx_agent, ctx_user = _agent_context()
+    # Audit 2026-11-30 (loop-memory 0.4.24): the same absent-vs-empty
+    # rule the write tools use, so a lookup addresses the namespace
+    # the caller means.
+    agent_id = _ns_arg(arguments, ctx_agent, "agent_id")
+    user_id = _ns_arg(arguments, ctx_user, "user_id")
     store = _store()
     if not mid and ext:
         row = store.find_memory_by_external_id(
-            agent_id or "", ext, user_id=user_id,
+            agent_id, ext, user_id=user_id,
         )
         if row is None:
             return [_text(f"No memory matches external_id={ext!r} for this agent.")]

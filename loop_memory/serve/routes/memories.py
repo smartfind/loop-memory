@@ -439,7 +439,7 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None) 
             raise HTTPException(400, "external_id is required")
         agent_id = body.get("agent_id")
         user_id = body.get("user_id")
-        row = store.find_memory_by_external_id(agent_id or "", ext, user_id=user_id)
+        row = store.find_memory_by_external_id(agent_id, ext, user_id=user_id)
         if row is None:
             raise HTTPException(404, "no memory matches that external_id")
         value = (body.get("value") or "up").strip().lower()
@@ -462,7 +462,7 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None) 
         row matches so the Agent can retry with a corrected tuple."""
         if not external_id:
             raise HTTPException(400, "external_id is required")
-        row = store.find_memory_by_external_id(agent_id or "", external_id, user_id=user_id)
+        row = store.find_memory_by_external_id(agent_id, external_id, user_id=user_id)
         if row is None:
             raise HTTPException(404, "no memory matches that external_id")
         deleted = store.delete_memory(row.id)

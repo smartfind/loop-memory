@@ -612,6 +612,67 @@ def _check_wiki_no_orphans(store: Any) -> DoctorCheck:
 
 # The full check library.  Each entry is a callable that takes
 # the live ``MemoryStore`` and returns a ``DoctorCheck``.
+def _check_host_guard(store: Any) -> DoctorCheck:
+    """The API must not answer for a host this machine does not own.
+
+    Audit 2026-11-30 (loop-memory 0.4.24).  ``loop-memory serve``
+    binds the API to the loopback interface, which used to read as
+    "only this machine can reach it".  A remote website can reach it
+    anyway: an attacker-owned domain pointed at ``127.0.0.1`` (DNS
+    rebinding) makes the browser send ``Host: evil.example.com`` and
+    ``Origin: http://evil.example.com``, which the CSRF guard read as
+    a same-origin request.  The read leg leaked the whole store even
+    with an auth token configured, because ``GET /api/memories`` is a
+    public path.
+
+    The host guard refuses any request whose ``Host`` names a public
+    domain name that is not one of this machine's own names, so the
+    rebind is stopped before it reaches a route.  This check reports
+    the guard and the operator's extra allow-list.
+
+    Upstream pattern reference (no code copied):
+    ``EverMind-AI/EverOS`` v1.8.0 (2026-11-25) -- "Every route now
+    refuses a request that carries another site's ``Origin`` or
+    arrives under a public domain name".
+    """
+    from .security.hostguard import machine_host_names
+
+    try:
+        cfg = store.get_setting("loop_memory_allowed_hosts")  # type: ignore[attr-defined]
+    except Exception:
+        cfg = None
+    extra = [str(x) for x in cfg] if isinstance(cfg, (list, tuple)) else (
+        [cfg] if isinstance(cfg, str) else []
+    )
+    own = sorted(machine_host_names())
+    details = {"allowed_hosts": extra, "machine_hosts": own}
+    if extra:
+        return DoctorCheck(
+            name="host_guard",
+            status=STATUS_INFO,
+            message=(
+                "the host guard is active and the operator allowed extra "
+                f"host names: {', '.join(extra)} -- every one of them can "
+                "reach the API from a browser on another origin"
+            ),
+            fix_hint=(
+                "remove a name with DELETE /api/admin/allowed-hosts unless a "
+                "proxy in front of loop-memory really forwards it"
+            ),
+            details=details,
+        )
+    return DoctorCheck(
+        name="host_guard",
+        status=STATUS_OK,
+        message=(
+            "the API answers only for hosts this machine owns (loopback and "
+            "its own names) -- a website that points a domain at 127.0.0.1 "
+            "cannot read or write the store"
+        ),
+        details=details,
+    )
+
+
 CHECKS: tuple[Callable[[Any], DoctorCheck], ...] = (
     _check_db_exists,
     _check_db_integrity,
@@ -624,6 +685,7 @@ CHECKS: tuple[Callable[[Any], DoctorCheck], ...] = (
     _check_wiki_no_orphans,
     _check_recall_paths_works,
     _check_plaintext_exposure,
+    _check_host_guard,
 )
 
 

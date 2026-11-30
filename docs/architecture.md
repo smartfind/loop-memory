@@ -68,11 +68,14 @@ flowchart TD
   `MemoryClient` contract, namespaces, graph operations, cognitive sleep, and
   portable bundle helpers.
 - **`export/`** — white-box `MEMORY.md` bundle export/import and Wiki forks.
-- **`security/`** — two layers: `secrets.py` is the local secret storage
-  abstraction backed by `~/.loop_memory/secrets.json` with mode `0600`;
-  `transport.py` (0.4.21) is the client-side transport guard that
-  refuses to send memory data over a plaintext connection to a
-  non-loopback host, and refuses unsafe redirects.
+- **`security/`** — three layers: `secrets.py` is the local secret
+  storage abstraction backed by `~/.loop_memory/secrets.json` with mode
+  `0600`; `transport.py` (0.4.21) is the client-side transport guard
+  that refuses to send memory data over a plaintext connection to a
+  non-loopback host, and refuses unsafe redirects; `hostguard.py`
+  (0.4.24) is the **server-side** guard that answers a request only
+  when its `Host` header names this machine, so a remote website that
+  rebinds its domain to `127.0.0.1` cannot drive the local API.
 - **`examples/`** — `demo.py` end-to-end smoke test used by CI.
 
 ## The 5-stage evolution pipeline
@@ -551,6 +554,105 @@ deployment: `loop-memory serve` records its bind address in the
 non-loopback bind as a warning.
 
 The full contract is in [docs/transport-security.md](./transport-security.md).
+
+## The host guard (audit 2026-11-30, loop-memory 0.4.24)
+
+`loop_memory/security/hostguard.py` is the server-side half of the
+security model. `transport.py` decides whether a *client* may send
+memory data over the wire; the host guard decides whether the *server*
+answers a request at all.
+
+The threat is **DNS rebinding**. `loop-memory serve` binds to
+`127.0.0.1`, which is a network boundary but not a browser one: a
+remote site can point its own domain at the loopback interface, and the
+browser then sends
+
+```
+Host: evil.example.com:7767
+Origin: http://evil.example.com:7767
+```
+
+Loop Memory's CSRF guard compared `Origin` with `Host`. Both come from
+the client, so the guard read the request as same-origin. The read leg
+was the damaging one — the CSRF guard only ran on state-changing
+methods and `GET /api/memories` is a *public* path, so a rebound `GET`
+returned the whole store even with a bearer token configured.
+
+The guard is a middleware in `serve/app.py`, registered **after** the
+static-cache middleware and therefore **inside** it but **outside**
+everything that matters: it runs before the auth check, before the CSRF
+check and before any route. Starlette runs the last-registered
+`@app.middleware("http")` outermost, so the effective order is
+
+```
+request
+  │
+  ├─ _static_cache_headers <-- Cache-Control for /static/*
+  ├─ _host_guard           <-- 403 "Host not allowed"   (0.4.24)
+  ├─ _auth_middleware      <-- bearer token (non-public paths)
+  ├─ _security_headers     <-- CSP / nosniff / frame-options
+  ├─ CORS
+  └─ route
+```
+
+The CSRF check lives *inside* `_auth_middleware`, so a rebound request
+is refused by the host guard before the CSRF guard can be fooled by a
+matching `Origin` / `Host` pair.
+
+The policy, in order:
+
+| `Host` header | answer |
+| --- | --- |
+| empty | allowed (HTTP/1.0) |
+| in the operator's `loop_memory_allowed_hosts` | allowed |
+| `localhost` / `*.localhost` | allowed |
+| a loopback or unspecified address of this machine | allowed |
+| one of this machine's own names (hostname, short name, FQDN, `getaddrinfo()`) | allowed |
+| any other **dotted** name (a public domain) | **refused** |
+| any other **single-label** name | allowed for a non-browser client, refused for a browser request (`Sec-Fetch-*`) |
+
+The machine's own names are resolved once and cached for 60 seconds
+(`machine_host_names()`), so the guard does not hit the resolver on
+every request.
+
+Two details worth knowing:
+
+* the security headers were extracted into a shared
+  `_apply_security_headers()` helper, because the 401 / 403 early-exit
+  paths used to answer **without** them;
+* the operator's allow-list is read from the `settings` table only for
+  a request that is *about to be refused* — a normal request never
+  touches it.
+
+`GET` / `PUT` / `DELETE /api/admin/allowed-hosts` manage the list, and
+`loop-memory doctor` reports it as the `host_guard` check. The full
+contract is in [docs/api.md](./api.md#the-host-guard-0424) and in
+[SECURITY.md](../SECURITY.md#dns-rebinding-0424).
+
+## One namespace rule on every surface (audit 2026-11-30, loop-memory 0.4.24)
+
+The namespace is normalised **once**, in the store, and every surface
+spells it the same way:
+
+| argument | meaning |
+| --- | --- |
+| **absent** | the surface's own session identity (the SDK's default `agent_id`, the MCP server's `LOOP_MEMORY_AGENT_ID`) |
+| **explicitly empty** (`""`, whitespace) | the **global** namespace |
+
+`loop_memory/storage/sqlite_store.py::_normalise_namespace()` turns
+`None`, `""` and whitespace into `None` — the global namespace — on the
+way *in*, so an invisible namespace can never be created. The exact
+lookups (`find_memory_by_external_id()`, `list_memories()`) match it
+with `_namespace_filter()`, which is null-safe and also reaches the
+rows an older release stored with a literal empty string.
+
+`loop_memory/mcp/__init__.py::_ns_arg()` keeps the *absent* and the
+*explicitly empty* apart for the MCP tools: `arguments.get(name) or
+ctx` would have collapsed them, and the caller would have got the
+session's private namespace when it asked for the shared one.
+
+The full contract is in
+[docs/namespace-isolation.md](./namespace-isolation.md#the-namespace-rule-audit-2026-11-30-loop-memory-0424).
 
 ## Request lifecycle
 

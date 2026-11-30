@@ -1,9 +1,16 @@
-"""Security helpers: secret storage and transport guard.
+"""Security helpers: secret storage, transport guard, host guard.
 
 ``secrets.py`` holds the cross-platform secret store; ``transport.py``
 holds the client-side transport guard added in 0.4.21 (see that module
-for the full rationale).
+for the full rationale); ``hostguard.py`` holds the **server-side** DNS
+rebinding guard added in 0.4.24.
 """
+from .hostguard import (
+    host_is_allowed,
+    looks_like_browser_fetch,
+    machine_host_names,
+    split_host_port,
+)
 from .transport import (
     InsecureTransportError,
     TransportVerdict,
@@ -25,6 +32,10 @@ from .secrets import (
 __all__ = [
     "InsecureTransportError",
     "TransportVerdict",
+    "host_is_allowed",
+    "looks_like_browser_fetch",
+    "machine_host_names",
+    "split_host_port",
     "assert_secure_transport",
     "classify_url",
     "install_safe_redirect_handler",
