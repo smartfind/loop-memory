@@ -66,6 +66,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..storage.identity import claim_signature, identity_tokens
 from ..storage.sqlite_store import MemoryStore
 
 log = logging.getLogger(__name__)
@@ -434,18 +435,29 @@ class Dreamer:
                 continue
             # Tokenise once per row.
             prepared = [
-                (row, _token_set(row["text"]))
+                (
+                    row,
+                    identity_tokens(row["text"], _token_set(row["text"])),
+                    claim_signature(row["text"]),
+                )
                 for row in bucket
             ]
             # Rows already consumed as a merge loser must not be
             # merged again (that would build a chain out of a pair
             # that is already resolved).
             dead: set[str] = set()
-            for i, (row_a, tokens_a) in enumerate(prepared):
+            for i, (row_a, tokens_a, sig_a) in enumerate(prepared):
                 if row_a["id"] in dead or not tokens_a:
                     continue
-                for row_b, tokens_b in prepared[i + 1:]:
+                for row_b, tokens_b, sig_b in prepared[i + 1:]:
                     if row_b["id"] in dead or not tokens_b:
+                        continue
+                    # Audit 2026-12-07 (loop-memory 0.4.25): rows that
+                    # make different claims are not near-duplicates.
+                    # "retries > 0" and "retries < 0" tokenise alike,
+                    # so the dream used to supersede one of them --
+                    # hiding a fact, not just paraphrasing it.
+                    if sig_a != sig_b:
                         continue
                     sim = _jaccard(tokens_a, tokens_b)
                     if sim < self.similarity:

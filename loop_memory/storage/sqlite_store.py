@@ -31,6 +31,7 @@ import uuid
 # Local imports are deferred inside recall_hybrid() to avoid a circular
 # dependency on .retrieval during package import; the helpers used by
 # _hydrate_* are imported here for the same reason.
+from .identity import claim_signature, identity_tokens  # noqa: E402
 from .retrieval import temporal_score  # noqa: E402
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -1416,6 +1417,15 @@ class MemoryStore:
                 "ON memories(subject_key) WHERE subject_key IS NOT NULL"
             )
 
+            # Audit 2026-12-07 (loop-memory 0.4.25) -- composite
+            # ordering index for the cursor walk.  The cursor compares
+            # ``(created_at, id)``, so the plain ``created_at`` index
+            # would have to sort every tie group at query time.
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mem_created_id "
+                "ON memories(created_at, id)"
+            )
+
             # One-shot FTS5 tokenizer migration. ``CREATE VIRTUAL TABLE
             # IF NOT EXISTS`` will *not* rebuild an existing FTS5 table
             # if its schema differs from the DDL — which is exactly
@@ -2342,25 +2352,34 @@ class MemoryStore:
         ``after_id`` returns rows strictly newer than that id. Both
         default to ``None`` (start from the most-recent / oldest row
         respectively).
+
+        Audit 2026-12-07 (loop-memory 0.4.25): the boundary is the
+        **composite key** ``(created_at, id)``, not ``created_at``
+        alone.  ``created_at`` is caller-settable
+        (``remember(created_at=...)``), so a whole batch of rows can
+        share one timestamp; with a single-column cursor the page
+        boundary landed *inside* such a tie group and the remaining
+        rows of that group were unreachable -- a walk over 10 tied
+        rows saw 3 of them and the other 7 could never be paged in.
+        The composite key makes the order total, so a walk visits
+        every row exactly once, no matter how the ties fall.
+        Same lesson as honcho v3.8.0 (#1619): "a walk that follows it
+        does not skip or repeat rows while the list changes".
         """
         with self._conn() as c:
             cursor_ts = None
-            if before_id:
+            cursor_key = None
+            boundary_id = before_id or after_id
+            if boundary_id:
                 row = c.execute(
-                    "SELECT created_at FROM memories WHERE id = ?",
-                    (before_id,),
+                    "SELECT created_at, id FROM memories WHERE id = ?",
+                    (boundary_id,),
                 ).fetchone()
                 if row is None:
-                    raise ValueError(f"before_id not found: {before_id}")
+                    which = "before_id" if before_id else "after_id"
+                    raise ValueError(f"{which} not found: {boundary_id}")
                 cursor_ts = row["created_at"]
-            elif after_id:
-                row = c.execute(
-                    "SELECT created_at FROM memories WHERE id = ?",
-                    (after_id,),
-                ).fetchone()
-                if row is None:
-                    raise ValueError(f"after_id not found: {after_id}")
-                cursor_ts = row["created_at"]
+                cursor_key = row["id"]
             clauses: list[str] = []
             params: list = []
             if session_id:
@@ -2372,13 +2391,20 @@ class MemoryStore:
             if min_score is not None:
                 clauses.append("score >= ?"); params.append(min_score)
             if before_id and cursor_ts is not None:
-                clauses.append("created_at < ?"); params.append(cursor_ts)
+                # (created_at, id) < (cursor_ts, cursor_key) written
+                # out longhand -- SQLite answers this with the
+                # ``idx_mem_created_id`` index instead of sorting the
+                # tie group at query time.
+                clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+                params.extend([cursor_ts, cursor_ts, cursor_key])
             if after_id and cursor_ts is not None:
-                clauses.append("created_at > ?"); params.append(cursor_ts)
+                clauses.append("(created_at > ? OR (created_at = ? AND id > ?))")
+                params.extend([cursor_ts, cursor_ts, cursor_key])
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             order = "ASC" if after_id else "DESC"
             rows = c.execute(
-                f"SELECT * FROM memories {where} ORDER BY created_at {order} LIMIT ?",
+                f"SELECT * FROM memories {where} "
+                f"ORDER BY created_at {order}, id {order} LIMIT ?",
                 (*params, limit),
             ).fetchall()
             mems = [self._row_to_memory(r) for r in rows]
@@ -2801,15 +2827,31 @@ class MemoryStore:
                 keep.add(h["id"])
 
         # --- rule 3 ----------------------------------------------------
-        clusters: list[tuple[set[str], dict]] = []
+        clusters: list[tuple[set[str], tuple[str, ...], dict]] = []
         for h in pending:
-            tokens = set(self._tokenize(h.get("text") or ""))
+            text = h.get("text") or ""
+            # Audit 2026-12-07 (loop-memory 0.4.25): the near-duplicate
+            # stage compares *claims*, not just prose.  The recall
+            # tokenizer drops ``>`` / ``<`` and single digits, so
+            # "retries > 0 ..." and "retries < 0 ..." looked like one
+            # fact (Jaccard 1.0) and the fold answered the opposite
+            # question without a word of warning.  claude-mem learned
+            # the same lesson (v17.2.3, #6747): comparison operators
+            # belong to the identity of a title.
+            tokens = identity_tokens(text, self._tokenize(text))
             if not tokens:
                 keep.add(h["id"])
                 continue
+            signature = claim_signature(text)
             row_h = info.get(h["id"])
             merged = False
-            for idx, (cluster_tokens, winner) in enumerate(clusters):
+            for idx, (cluster_tokens, cluster_sig, winner) in enumerate(clusters):
+                # Different claims never fold, however similar the
+                # wording: a different operator (" > " vs " < ") or a
+                # different number ("0" vs "5") means the rows say
+                # something else entirely.
+                if signature != cluster_sig:
+                    continue
                 union = len(tokens | cluster_tokens)
                 if not union:
                     continue
@@ -2818,13 +2860,13 @@ class MemoryStore:
                     continue
                 row_w = info.get(winner["id"])
                 if row_h is not None and row_w is not None and _stamp(row_h) > _stamp(row_w):
-                    clusters[idx] = (cluster_tokens, h)
+                    clusters[idx] = (cluster_tokens, cluster_sig, h)
                     keep.discard(winner["id"])
                     keep.add(h["id"])
                 merged = True
                 break
             if not merged:
-                clusters.append((tokens, h))
+                clusters.append((tokens, signature, h))
                 keep.add(h["id"])
 
         return [h for h in hits if h["id"] in keep]

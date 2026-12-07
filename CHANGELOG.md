@@ -1,3 +1,151 @@
+## [0.4.25] - 2026-12-07
+
+### fix
+
+- **The cursor walk reaches every row.** `MemoryStore.list_memories_cursor()`
+  — the engine behind `GET /api/memories/page` — compared the boundary
+  row's `created_at` alone and ordered by `created_at` alone:
+
+  ```sql
+  -- before 0.4.25
+  WHERE created_at < ?          -- before_id
+  ORDER BY created_at DESC LIMIT ?
+  ```
+
+  `created_at` is **caller-settable** (`remember(created_at=...)` on the
+  SDK, `POST /api/v1/memories` on the REST surface), so a whole batch of
+  rows can share one timestamp. With a single-column cursor the page
+  boundary landed *inside* such a tie group, and the rows of that group
+  that sort after the boundary were returned by **no page at all** — a
+  walk over ten tied rows returned **three** of them and the other
+  **seven** were unreachable through any sequence of pages. Reproduced
+  before the fix, through the public endpoint as well.
+
+  The boundary is now the **composite key** `(created_at, id)`:
+
+  ```sql
+  -- after 0.4.25
+  WHERE created_at < ? OR (created_at = ? AND id < ?)
+  ORDER BY created_at DESC, id DESC LIMIT ?
+  ```
+
+  `id` is the primary key, so the order is **total**: every row has
+  exactly one position and "strictly before the boundary" agrees with
+  the ordering by construction. A walk now visits every row exactly
+  once — with ties, with unique timestamps, and with rows inserted
+  between pages. A new `idx_mem_created_id` index serves the query
+  without sorting the tie group at query time. The wire contract is
+  unchanged: the cursor is still a memory id (`before_id` /
+  `after_id` / `next_before_id` / `next_after_id`).
+
+  Upstream pattern reference (no code copied):
+  `plastic-labs/honcho` v3.8.0 (2026-12-04) — #1619: "A walk that
+  follows it does not skip or repeat rows while the list changes,
+  which an offset walk does without the cache (2.6 % of rows skipped
+  in a 47,500-row walk with concurrent writes)."
+
+- **Opposite facts no longer fold into one row.** The near-duplicate
+  stage — rule 3 of `latest_only` recall, and the write-side stage of
+  the dream pass — decided that two rows said the same thing by
+  comparing them with the **recall tokenizer**. That tokenizer is
+  tuned for matching a short query against a long document: it drops
+  every token shorter than two characters and has no notion of
+  punctuation. So
+
+  ```
+  "retries > 0 means the request failed"
+  "retries < 0 means the request failed"
+  ```
+
+  both tokenised to `{retries, means, the, request, failed}` —
+  Jaccard **1.0** — and the fold kept the newer row. An agent asking
+  "when do retries happen?" was answered with a fact about a
+  condition that never holds, with no error anywhere. The dream pass
+  went further: it marked the losing row **superseded**, so the fact
+  was not just missing from the answer, it was gone from the store's
+  current view.
+
+  The inversion is the tell: the old fold merged the *opposite*
+  claims and kept the *paraphrases* apart ("...on every request" vs
+  "...on every request again" scored 0.83 and stayed two rows).
+
+  Identity now has its own vocabulary, in a new module
+  `loop_memory/storage/identity.py`:
+
+  | helper | what it produces |
+  | --- | --- |
+  | `comparison_operators(text)` | `>=` `<=` `!=` `=` `<` `>` as standalone tokens (`==` folds onto `=`, `<>` onto `!=`) |
+  | `numeric_literals(text)` | every numeric literal, normalised (`5` = `5.0`, `007` = `7`) |
+  | `claim_signature(text)` | the two together — the **veto key** |
+  | `identity_tokens(text, base_tokens)` | the caller's tokens **plus** the comparison operators |
+
+  Two rows may only be folded into one fact when their **claim
+  signatures are equal**. A different operator (`>` vs `<`) or a
+  different number (`0` vs `5`) means the rows make different claims,
+  and no amount of prose similarity can fold them together. The veto
+  is applied on the read side (`recall` / `recall_hybrid` with
+  `latest_only=1`) and on the write side (the dream pass).
+
+  Numbers are in the signature as well as operators: upstream fixed
+  the operator case, but the same root cause drops every single-digit
+  number from the recall tokenizer, so `"retries > 0 ..."` and
+  `"retries > 5 ..."` were still one fact.
+
+  The recall tokenizer itself is deliberately untouched: it serves
+  LIKE / BM25 matching, where dropping short tokens and punctuation
+  helps, and changing it would move every lexical-ranking baseline
+  (audit 2026-11-01, loop-memory 0.4.18). Identity gets its own
+  vocabulary instead of borrowing the recall one.
+
+  Upstream pattern reference (no code copied):
+  `thedotmack/claude-mem` v17.2.3 (2026-12-04) — #6747: "**Dedup
+  keeps observations about opposite conditions apart** — titles such
+  as `retries > 0` and `retries < 0` were merged into one row.
+  **Standalone comparison operators are now part of the title's
+  identity**."
+
+### feature
+
+- **`loop_memory/storage/identity.py`** — the shared identity
+  vocabulary described above: `comparison_operators()`,
+  `numeric_literals()`, `claim_signature()` and `identity_tokens()`.
+  One module, used by the read side and the write side, so the two
+  cannot disagree about what "the same fact" means.
+
+### test
+
+- 24 new regression cases in
+  `tests/test_pagination_and_identity_2026_12_07.py`. **12 of them
+  fail against 0.4.24**, so they pin the defects rather than the
+  implementation. They cover: the cursor walk over tied timestamps
+  (descending and ascending), a page size that splits a tie group,
+  mixed tie / unique timestamps, rows inserted between pages, the
+  strict cursor boundary, the unknown cursor, the single-row store,
+  and the HTTP endpoint; plus the claim identity — opposite
+  comparison operators (`>` vs `<`), `!=` vs `=`, different numbers,
+  the hybrid path, `latest_only` agreeing with the full recall, the
+  plain near-duplicate fold still folding, the distinct-fact case
+  still not folding, the default recall unchanged, the dream pass no
+  longer superseding an opposite claim, the dream pass still
+  superseding a real near-duplicate, and the identity helpers
+  themselves. Suite at **1192 passed / 4 skipped**.
+
+### doc
+
+- `docs/research/2026-12-07.md` — the weekly audit this release came
+  from: 537 releases across 11 of the 31 watched repositories, the
+  release bodies read in full, and the adopt / defer / reject
+  decisions (including why the batch-transaction and unknown-flag
+  upstream fixes were rejected).
+- `docs/architecture.md` — a new *every row reachable, every fact
+  distinct* section: the composite cursor key and why a
+  single-column cursor skips rows, the identity vocabulary and why it
+  is separate from the recall tokenizer.
+- `docs/api.md` — `GET /api/memories/page` is now documented (it was
+  implemented since 0.4.12 but never listed), including the composite
+  cursor semantics; `latest_only=1` and `POST /api/v1/dream` now
+  state that the near-duplicate fold compares claims.
+
 ## [0.4.24] - 2026-11-30
 
 ### fix

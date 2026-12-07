@@ -654,6 +654,83 @@ session's private namespace when it asked for the shared one.
 The full contract is in
 [docs/namespace-isolation.md](./namespace-isolation.md#the-namespace-rule-audit-2026-11-30-loop-memory-0424).
 
+## Every row reachable, every fact distinct (audit 2026-12-07, loop-memory 0.4.25)
+
+Two defects, one theme: an answer has to be **reachable**, and the answer
+you get back has to be the answer you asked for.
+
+### The cursor boundary is a total key
+
+`MemoryStore.list_memories_cursor()` backs `GET /api/memories/page`. It
+paginates by **cursor**, not by offset, so a row inserted between two
+pages cannot shift the pages around it. But the cursor itself was
+incomplete: it compared and ordered by `created_at` alone.
+
+```sql
+-- before 0.4.25
+WHERE created_at < ?          -- before_id
+ORDER BY created_at DESC LIMIT ?
+```
+
+`created_at` is **caller-settable** (`remember(created_at=…)`,
+`POST /api/v1/memories`), so a batch of rows can share one timestamp.
+With a single-column cursor the page boundary lands *inside* that tie
+group, and the rows of the group that sort after the boundary are
+returned by **no page at all** — ten tied rows walked to three.
+
+The boundary is now the **composite key** `(created_at, id)`:
+
+```sql
+-- after 0.4.25
+WHERE created_at < ? OR (created_at = ? AND id < ?)
+ORDER BY created_at DESC, id DESC LIMIT ?
+```
+
+`id` is the primary key, so the order is **total**: every row has
+exactly one position, and "strictly before the boundary" agrees with
+the ordering by construction. A walk now visits every row exactly
+once — with ties, with unique timestamps, and with rows inserted
+between pages. The composite index `idx_mem_created_id` serves it
+without sorting the tie group at query time.
+
+The wire contract is unchanged: the cursor is still a memory id
+(`before_id` / `after_id` / `next_before_id` / `next_after_id`).
+
+### Identity is not the recall tokenizer
+
+Rule 3 of `_filter_latest_only()` — and the write-side near-duplicate
+stage of the dream pass — fold rows that say the same thing. They used
+to decide that with the **recall tokenizer**, which is tuned for
+matching a short query against a long document: it drops every token
+shorter than two characters and has no notion of punctuation.
+
+So `"retries > 0 means the request failed"` and `"retries < 0 means the
+request failed"` tokenise identically (Jaccard **1.0**) and the fold
+kept the newer one. The agent asked "when do retries happen?" and was
+answered with a fact about a condition that never holds — silently.
+The dream pass went further and marked the losing row **superseded**.
+
+Identity now has its own vocabulary, in
+`loop_memory/storage/identity.py`:
+
+| helper | what it produces |
+| --- | --- |
+| `comparison_operators(text)` | `>=` `<=` `!=` `=` `<` `>` as standalone tokens (`==` → `=`, `<>` → `!=`) |
+| `numeric_literals(text)` | every numeric literal, normalised (`5` = `5.0`, `007` = `7`) |
+| `claim_signature(text)` | the two together — the **veto key** |
+| `identity_tokens(text, base_tokens)` | the caller's tokens **plus** the comparison operators |
+
+Two rows may only be folded into one fact when their **claim
+signatures are equal**. A different operator (`>` vs `<`) or a
+different number (`0` vs `5`) means the rows make different claims,
+and no amount of prose similarity can fold them together.
+
+The recall tokenizer is deliberately left alone: it serves LIKE/BM25
+matching, where dropping short tokens and punctuation helps, and
+changing it would move every lexical-ranking baseline (audit
+2026-11-01, loop-memory 0.4.18). Identity gets its own vocabulary
+instead of borrowing the recall one.
+
 ## Request lifecycle
 
 ```mermaid
@@ -688,8 +765,19 @@ sequenceDiagram
 
 ## Testing
 
-- **1041 tests across 79 files** (1041 passed / 4 skipped; all run via
+- **1192 tests across 84 files** (1192 passed / 4 skipped; all run via
   `pytest -q`), pinned by:
+  - 24 new in 0.4.25 — `tests/test_pagination_and_identity_2026_12_07.py`:
+    the cursor walk over tied timestamps (desc and asc), a page size
+    that splits a tie group, mixed tie / unique timestamps, rows
+    inserted between pages, the strict cursor boundary, and the HTTP
+    endpoint; plus the claim identity — opposite comparison operators
+    (`>` vs `<`), `!=` vs `=`, different numbers, the hybrid path,
+    `latest_only` agreeing with the full recall, the plain
+    near-duplicate fold still folding, and the dream pass no longer
+    superseding an opposite claim. **12 of them fail against
+    0.4.24** — the old fold merged the *opposite* claims and kept the
+    *paraphrases* apart.
   - 37 new in 0.4.21 — `tests/test_transport_security_2026_11_08.py`
     pins the whole transport contract: the `classify_url` /
     `is_loopback_host` matrix (including `0.0.0.0` as a *wildcard
