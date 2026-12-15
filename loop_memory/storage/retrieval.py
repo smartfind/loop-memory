@@ -24,6 +24,32 @@ from typing import Any, Iterable
 DEFAULT_RRF_K = 60
 
 
+def source_token(name: str) -> str:
+    """Normalise a source name to the token the store compares with.
+
+    One definition, used by the wiki scope filter and by the memory
+    source filter, so the two can never disagree about what
+    ``"Codex"`` and ``"codex"`` mean.
+    """
+    return (name or "").strip().lower().replace(" ", "-")
+
+
+def source_matches(row_source: str | None, token: str | None) -> bool:
+    """Does a row's ``source`` belong to the requested source?
+
+    A memory written by the ``codex`` watcher -- or by one of its
+    sub-sources (``codex/thread-1``) -- belongs to the ``codex``
+    source.  ``all`` matches everything.
+
+    Audit 2026-12-15 (loop-memory 0.4.26): this rule used to live
+    inside one recall path only, so the legacy and the hybrid path
+    answered the same question differently.
+    """
+    if not token:
+        return True
+    return (row_source or "").split("/")[0] in (token, "all")
+
+
 def _escape_fts(query: str) -> str:
     """Wrap the query for FTS5's MATCH expression.
 

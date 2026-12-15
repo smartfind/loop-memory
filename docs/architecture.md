@@ -731,6 +731,100 @@ changing it would move every lexical-ranking baseline (audit
 2026-11-01, loop-memory 0.4.18). Identity gets its own vocabulary
 instead of borrowing the recall one.
 
+## The filter is in the query (audit 2026-12-15, loop-memory 0.4.26)
+
+Four defects, one theme: *a filter belongs in the query, a page must
+reach every row, a backup must survive a failed replacement, and two
+surfaces that answer the same question must answer it the same way.*
+
+### The read route filters in SQL
+
+`GET /api/memories` used to ask the store for the newest
+`limit * 4` rows of **any** source, drop the ones that did not match
+in Python, and truncate the rest to `limit`:
+
+```python
+# before 0.4.26
+rows = store.list_memories(..., limit=limit * 4)   # newest of ANY source
+rows = [r for r in rows if (r.source == source)]   # filter in Python
+rows = rows[:limit]
+```
+
+A store whose newest rows came from another watcher answered
+`?source=codex` with **no rows at all** while hundreds of matching
+rows sat further down. The `session_id` filter was left out of the
+query entirely on that branch and re-applied on top afterwards, so
+the page was truncated twice.
+
+Both filters are query parameters now, and `limit` is clamped to
+1..500 like every other read route -- an unbounded `limit=-1` became
+SQLite's `LIMIT -1`, which means *no limit*.
+
+### The page reaches every row
+
+`offset` has been on this route in the API reference since 0.3.0 and
+**no code read it**: a client paging with `?limit=5&offset=5` got the
+first page again, forever (FastAPI ignores unknown query parameters,
+so the call looked like it worked).
+
+`MemoryStore.list_memories()` gained an `offset` and a total order:
+
+```sql
+-- after 0.4.26
+ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+```
+
+The `id` tie-break is the same one the cursor walk uses (audit
+2026-12-07, loop-memory 0.4.25), so the offset and the cursor agree
+on what "the next page" means.
+
+### The snapshot is replaced atomically
+
+The snapshot writer built the new file under the **system** temp
+directory, **unlinked the destination**, and only then moved the new
+file into place. A cross-device move -- the normal case when `TMPDIR`
+is on another filesystem, the usual setup on a Linux server -- is a
+*copy*, and the destination was already gone by then, so a copy that
+failed half way left the user with **no backup at all** and a
+truncated file in its place.
+
+The snapshot is now built in a temp directory **next to the
+destination** and moved into place with `os.replace()`: one
+filesystem, one atomic rename, and the archive that is already there
+survives every failure up to the final instant.
+
+### One surface, one rule: the two recall paths
+
+Loop Memory has two recall paths -- the legacy `recall()` and the
+RRF-fused `recall_hybrid()` -- and they used to answer the same
+question differently:
+
+| path | `source="codex"` | used by |
+| --- | --- | --- |
+| `recall()` | every watcher's memories | the **MCP server** |
+| `recall_hybrid()` | only the `codex` memories | the HTTP surface, the SDK, the CLI |
+
+The two jobs are now two arguments:
+
+* `source` -- restrict the **memories** to one watcher. Both paths
+  apply it, with the same rule (`codex/thread-1` counts as `codex`),
+  before the limit. The rule lives in one place
+  (`retrieval.source_matches()`), so the two paths cannot drift apart
+  again.
+* `wiki_scope` -- the wiki's **visibility** token (the client tokens
+  `codex` / `claude` / `hermes` / `openclaw` plus `global` and
+  `all`; see `loop_memory/wiki/scope.py`). It defaults to `source`,
+  so every existing caller is unchanged.
+
+The MCP tool used to send the caller's **identity** as the `source`
+argument (`arguments.get("source") or ctx_agent`). An identity is not
+a content filter: on the hybrid path it narrowed the shared memory
+pool to one watcher, on the legacy path it did not, so the answer
+depended on which path the deployment took. The identity belongs in
+the namespace (`agent_id`, which was already doing that job), and the
+shared memory pool stays shared -- the watchers write global rows on
+purpose, so every agent benefits from what the others learned.
+
 ## Request lifecycle
 
 ```mermaid
@@ -765,8 +859,24 @@ sequenceDiagram
 
 ## Testing
 
-- **1192 tests across 84 files** (1192 passed / 4 skipped; all run via
+- **1229 tests across 86 files** (1229 passed / 4 skipped; all run via
   `pytest -q`), pinned by:
+  - 37 new in 0.4.26 -- `tests/test_read_filters_and_snapshot_2026_12_15.py`
+    (27) and `tests/test_recall_channels_2026_12_15.py` (10). **23 of
+    them fail against 0.4.25**, so they pin the defects rather than
+    the implementation: the source filter on a page of competing
+    sources, the session filter on the same branch, the documented
+    `offset` (applied, counting the filtered rows, past the end,
+    negative), the limit clamp (the maximum, a negative limit that
+    used to mean *no limit*), the store's own `offset`, the session
+    routes' limit, the snapshot's atomic replacement (a failed
+    replacement keeps the old archive and leaves no partial file, no
+    temp directory behind, a valid and restorable file, a nested
+    destination), the foreign-file refusal, and the recall contract
+    (the two paths agree, the legacy path honours the source, a
+    sub-source counts as its parent, the wiki scope is its own
+    argument, the MCP tool keeps the shared pool and honours an
+    explicit source).
   - 24 new in 0.4.25 — `tests/test_pagination_and_identity_2026_12_07.py`:
     the cursor walk over tied timestamps (desc and asc), a page size
     that splits a tie group, mixed tie / unique timestamps, rows

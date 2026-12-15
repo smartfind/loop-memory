@@ -1,3 +1,190 @@
+## [0.4.26] - 2026-12-15
+
+### fix
+
+- **The read filter belongs in the query, not on top of the answer.**
+  `GET /api/memories?source=codex` asked the store for the newest
+  `limit * 4` rows of **any** source, dropped the ones that did not
+  match in Python, and truncated the rest to `limit`:
+
+  ```python
+  # before 0.4.26
+  rows = store.list_memories(..., limit=limit * 4)   # newest of ANY source
+  rows = [r for r in rows if (r.source == source)]   # filter in Python
+  rows = rows[:limit]
+  ```
+
+  A store whose newest rows came from another watcher therefore
+  answered the request with **no rows at all** while hundreds of
+  matching rows sat further down -- the caller read "there is nothing
+  here" and stopped paging. Reproduced before the fix: 1000 `claude`
+  rows written after 50 `codex` rows, and `?source=codex&limit=10`
+  returned **0 rows** against a store that held 50. The `session_id`
+  filter was worse on the same branch: it was left out of the query
+  entirely and re-applied on top afterwards, so the page was truncated
+  twice.
+
+  Both filters are parameters of the store query now, so the limit
+  counts the rows that survived them -- the same lesson as the
+  namespace predicate (audit 2026-11-15, loop-memory 0.4.22).
+
+  Upstream pattern reference (no code copied):
+  `NevaMind-AI/memU` v3.0.0-beta.0 (2026-12-09) -- #580 ("paginate
+  list_all_recall_files with a keyset cursor"), #663 ("validate
+  RecallFile pagination inputs").
+
+- **A documented page parameter that does nothing is a broken
+  promise.** `offset` has been on `GET /api/memories` in the API
+  reference since 0.3.0 -- and **no code read it**. A client paging
+  with `?limit=5&offset=5` got the first page again, forever
+  (FastAPI ignores unknown query parameters, so the call looked like
+  it worked).
+
+  The same route had no bound on `limit` at all: `limit=-1` became
+  SQLite's `LIMIT -1`, which means *no limit*, and dumped the whole
+  store in one response. The sibling routes (`/api/v1/memories`,
+  `/api/memories/page`) already clamped to 1..500; the dashboard's own
+  route and the two session routes did not.
+
+  `offset` is applied by the database now (`LIMIT ? OFFSET ?` in
+  `MemoryStore.list_memories()`), so it counts the rows that survived
+  the filters, and `limit` is clamped to 1..500 on the three routes
+  that read rows without a bound. The dashboard's own calls (`limit:
+  200` / `300` / `500`) are inside the new bound.
+
+  Upstream pattern reference (no code copied):
+  `CaviraOSS/LongMemory` V2.1.3 (2026-12-10) -- #247 ("bound
+  longmemory_recall when k is omitted").
+
+- **A failed replacement must not destroy the previous archive.** The
+  snapshot writer built the new file under the **system** temp
+  directory, **unlinked the destination**, and only then moved the new
+  file into place:
+
+  ```python
+  # before 0.4.26
+  if out.exists():
+      out.unlink()                # the old archive is gone
+  shutil.move(str(tmp), str(out))  # a cross-device move is a *copy*
+  ```
+
+  A cross-device move -- the normal case when `TMPDIR` is on another
+  filesystem, the usual setup on a Linux server -- is a **copy**,
+  not a rename, and the destination had already been deleted by then.
+  A copy that failed half way (no space, a permissions change, a
+  dropped mount) left the user with **no backup at all** and a
+  truncated file in its place. On a single filesystem the `unlink` +
+  `rename` pair threw away the atomicity the rename alone would have
+  given.
+
+  The snapshot is built in a temp directory **next to the
+  destination** and moved into place with `os.replace()`: one
+  filesystem, one atomic rename, and the archive that is already there
+  survives every failure up to the final instant. The restore side
+  learned one thing too -- a file that is not a SQLite database at
+  all ("file is not a database" is a `DatabaseError`, not an
+  `OperationalError`) now raises the same friendly `ValueError` as a
+  file with the wrong magic, instead of a raw sqlite3 exception.
+
+  Upstream pattern reference (no code copied):
+  `thedotmack/claude-mem` v17.3.2 (2026-12-02) -- #6951 ("A
+  full-history export can no longer overwrite your archive with an
+  empty one"); `rohitg00/agentmemory` v0.9.36 (2026-12-13) -- #1968
+  ("Backups preserve observation and lesson access logs, including
+  after an interrupted restore").
+
+- **One surface, one rule: the two recall paths must agree.**
+  Loop Memory has two recall paths -- the legacy `recall()` and the
+  RRF-fused `recall_hybrid()` -- and they answered the same question
+  *differently*:
+
+  | path | `source="codex"` | used by |
+  | --- | --- | --- |
+  | `recall()` | every watcher's memories | the **MCP server** |
+  | `recall_hybrid()` | only the `codex` memories | the HTTP surface, the SDK, the CLI |
+
+  So the same agent got a different answer depending on how it asked,
+  and the "one source" contract was true on one surface and false on
+  the other.
+
+  The MCP tool made it worse: it sent the caller's **identity** as
+  the `source` argument (`source = arguments.get("source") or
+  ctx_agent`). An identity is not a content filter -- on the hybrid
+  path it narrowed the shared memory pool to one watcher, on the
+  legacy path it did not, so the answer depended on which path the
+  deployment took.
+
+  The two jobs are now two arguments:
+
+  * `source` -- restrict the **memories** to one watcher. Both paths
+    apply it, with the same rule (`codex/thread-1` counts as
+    `codex`), before the limit, so the limit counts the rows that
+    survived it. The rule lives in one place
+    (`retrieval.source_matches()`), so the two paths cannot drift
+    apart again.
+  * `wiki_scope` -- the wiki's **visibility** token (the client
+    tokens `codex` / `claude` / `hermes` / `openclaw` plus `global`
+    and `all`; see `loop_memory/wiki/scope.py`). It defaults to
+    `source`, so every existing caller is unchanged.
+
+  The MCP tool now sends the identity as the **namespace** (which is
+  what it is -- `agent_id` was already doing that job) and keeps the
+  wiki scoped to the client. The shared memory pool stays shared: the
+  watchers write global rows on purpose, so every agent benefits from
+  what the others learned, and the namespace (`agent_id` /
+  `user_id`) is what narrows them. An explicit `source` argument still
+  works and is now in the tool's schema.
+
+  Upstream pattern reference (no code copied):
+  `rohitg00/agentmemory` v0.9.35 (2026-12-06) -- #1872 ("The
+  `mem::remember` duplicate check searches only memories, so
+  observations no longer crowd real candidates out of its top 50").
+
+### feature
+
+- **`loop_memory/storage/retrieval.py` gained the shared source
+  rules** -- `source_token()` and `source_matches()` -- so the wiki
+  scope filter and the memory source filter cannot drift apart.
+- **`MemoryStore.list_memories()` gained an `offset`** and the
+  ordering is total (`created_at`, `id`), matching the cursor walk
+  of 0.4.25.
+- **The MCP `recall` tool declares its `source` argument** in the
+  input schema, so an agent can ask for one watcher's memories.
+
+### test
+
+- 37 new regression cases in
+  `tests/test_read_filters_and_snapshot_2026_12_15.py` (27) and
+  `tests/test_recall_channels_2026_12_15.py` (10). **23 of them fail
+  against 0.4.25**, so they pin the defects rather than the
+  implementation. They cover: the source filter on a page of
+  competing sources, the session filter on the same branch, the
+  documented `offset` (applied, counting the filtered rows, past the
+  end, negative), the limit clamp (the maximum, a negative limit that
+  used to mean *no limit*, the default page), the store's own
+  `offset`, the session routes' limit, the snapshot's atomic
+  replacement (a failed replacement keeps the old archive and leaves
+  no partial file, no temp directory behind, a valid and restorable
+  file, a nested destination), the foreign-file refusal, and the
+  recall contract (the two paths agree, the legacy path honours the
+  source, a sub-source counts as its parent, the wiki scope is its
+  own argument, the MCP tool keeps the shared pool and honours an
+  explicit source). Suite at **1229 passed / 4 skipped**.
+
+### doc
+
+- `docs/research/2026-12-15.md` -- the weekly audit this release came
+  from: 1171 releases across 17 of the 31 watched repositories (633
+  of them new since 2026-12-07), the release bodies read in full, and
+  the adopt / defer / reject decisions.
+- `docs/api.md` -- `GET /api/memories` is documented with its real
+  filter, offset and limit contract; the recall rows state that
+  `source` narrows the memories and `wiki_scope` names the wiki's
+  visibility token.
+- `docs/architecture.md` -- a new *the filter is in the query* section:
+  the read filters, the paging contract, the atomic snapshot and the
+  two recall paths.
+
 ## [0.4.25] - 2026-12-07
 
 ### fix

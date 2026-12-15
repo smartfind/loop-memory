@@ -32,7 +32,11 @@ import uuid
 # dependency on .retrieval during package import; the helpers used by
 # _hydrate_* are imported here for the same reason.
 from .identity import claim_signature, identity_tokens  # noqa: E402
-from .retrieval import temporal_score  # noqa: E402
+from .retrieval import (  # noqa: E402
+    source_matches,
+    source_token,
+    temporal_score,
+)
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -2280,6 +2284,12 @@ class MemoryStore:
         # rows first, which is what the dream sweep wants -- the rows
         # it needs to judge are the ones closest to their deadline.
         order: str = "desc",
+        # Audit 2026-12-15 (loop-memory 0.4.26): the offset is applied
+        # by the database, so it counts the rows that survived the
+        # filters.  A caller that filters in Python instead gets an
+        # offset into the *unfiltered* page -- see the note in
+        # ``loop_memory/serve/routes/memories.py``.
+        offset: int = 0,
     ) -> list[StoredMemory]:
         clauses: list[str] = []
         params: list = []
@@ -2324,10 +2334,12 @@ class MemoryStore:
             params.append(external_id)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         direction = "ASC" if str(order).lower().startswith("asc") else "DESC"
+        offset = max(0, int(offset or 0))
         with self._conn() as c:
             rows = c.execute(
-                f"SELECT * FROM memories {where} ORDER BY created_at {direction} LIMIT ?",
-                (*params, limit),
+                f"SELECT * FROM memories {where} "
+                f"ORDER BY created_at {direction}, id {direction} LIMIT ? OFFSET ?",
+                (*params, max(0, int(limit or 0)), offset),
             ).fetchall()
             return [self._row_to_memory(r) for r in rows]
 
@@ -2875,6 +2887,11 @@ class MemoryStore:
                include: tuple[str, ...] = ("memories", "wiki", "entities"),
                bump_signals: bool = True,
                source: str | None = None,
+               # Audit 2026-12-15 (loop-memory 0.4.26): the wiki's
+               # visibility token, kept apart from ``source`` (which
+               # narrows the *memories*).  ``None`` falls back to
+               # ``source``, so every existing caller is unchanged.
+               wiki_scope: str | None = None,
                max_chars: int | None = None,
                level: int = 1,
                # Audit 2026-10-18: optional bi-temporal filter. When
@@ -3088,8 +3105,9 @@ class MemoryStore:
                 tag_clause, tag_params = self._like_clause("tags", tokens)
                 scope_sql = ""
                 scope_params: list[str] = []
-                if source:
-                    scope_token = self._source_token(source)
+                scope_value = source if wiki_scope is None else wiki_scope
+                if scope_value:
+                    scope_token = self._source_token(scope_value)
                     if scope_token:
                         scope_sql = " AND (scope IN ('global', 'all') OR instr(','||scope||',', ?) > 0)"
                         scope_params.append("," + scope_token + ",")
@@ -3164,6 +3182,21 @@ class MemoryStore:
                 out["entities"].sort(key=lambda m: -m["score"])
                 out["entities"] = out["entities"][:limit]
 
+        # Audit 2026-12-15 (loop-memory 0.4.26): the legacy path now
+        # honours the memory source filter exactly like the hybrid
+        # path does.  Before, the two paths answered the same
+        # question differently: ``recall_hybrid()`` dropped the
+        # memories that came from another watcher and ``recall()``
+        # returned them all, so the MCP server (which uses the legacy
+        # path) and the HTTP surface (which uses the hybrid path)
+        # disagreed about what ``source=`` means.  The filter runs
+        # *before* the truncation so the limit counts the rows that
+        # survived it.
+        if source and out["memories"]:
+            tok = self._source_token(source)
+            out["memories"] = [
+                m for m in out["memories"] if source_matches(m.get("source"), tok)
+            ]
         # Audit 2026-10-25 (loop-memory 0.4.16): latest-only collapse
         # runs *before* the payload budget so a stale version cannot
         # eat the caller's character budget. The truncation to
@@ -3262,6 +3295,11 @@ class MemoryStore:
         include: tuple[str, ...] = ("memories", "wiki", "entities"),
         bump_signals: bool = False,
         source: str | None = None,
+        # Audit 2026-12-15 (loop-memory 0.4.26): the wiki's
+        # visibility token, kept apart from ``source`` (which narrows
+        # the *memories*).  ``None`` falls back to ``source``, so every
+        # existing caller is unchanged.
+        wiki_scope: str | None = None,
         max_chars: int | None = None,
     ) -> dict[str, list[dict]]:
         """L0 outline recall + optional ``max_chars`` budget.
@@ -3340,6 +3378,14 @@ class MemoryStore:
                         "why": why,
                     })
                 out["memories"].sort(key=lambda m: -m["score"])
+                # Audit 2026-12-15 (loop-memory 0.4.26): the same
+                # memory-source rule the other two recall paths use.
+                if source and out["memories"]:
+                    tok = self._source_token(source)
+                    out["memories"] = [
+                        m for m in out["memories"]
+                        if source_matches(m.get("source"), tok)
+                    ]
                 out["memories"] = out["memories"][:limit]
 
             if "wiki" in include:
@@ -3349,8 +3395,9 @@ class MemoryStore:
                 tag_clause, tag_params = self._like_clause("tags", tokens)
                 scope_sql = ""
                 scope_params: list[str] = []
-                if source:
-                    scope_token = self._source_token(source)
+                scope_value = source if wiki_scope is None else wiki_scope
+                if scope_value:
+                    scope_token = self._source_token(scope_value)
                     if scope_token:
                         scope_sql = " AND (scope IN ('global', 'all') OR instr(','||scope||',', ?) > 0)"
                         scope_params.append("," + scope_token + ",")
@@ -4130,6 +4177,11 @@ class MemoryStore:
         query: str,
         limit: int = 12,
         source: str | None = None,
+        # Audit 2026-12-15 (loop-memory 0.4.26): the wiki's
+        # visibility token, kept apart from ``source`` (which narrows
+        # the *memories*).  ``None`` falls back to ``source``, so
+        # every existing caller is unchanged.
+        wiki_scope: str | None = None,
         rrf_k: int = 60,
         bm25_pool: int = 50,
         embed_pool: int = 50,
@@ -4193,6 +4245,18 @@ class MemoryStore:
         ``source`` is None, no scope filter is applied (the dashboard
         + admin recall see everything).
 
+        Audit 2026-12-15 (loop-memory 0.4.26): ``source`` is the
+        wiki's **visibility token**, and it narrows the *wiki* only.
+        The memory pool is shared on purpose -- the watchers write
+        global rows (a NULL ``agent_id``) so every agent benefits
+        from what the others learned -- so the memories are narrowed
+        by the namespace (``agent_id`` / ``user_id``) and by nothing
+        else.  The entity channel used to apply the wiki token to the
+        memories as well, so the fused answer was a mixture: the
+        entity hits came from one watcher and the BM25 / LIKE /
+        semantic hits from all of them.  Every channel now agrees with
+        what ``recall()`` has always returned.
+
         ``level`` is the OpenViking-style tiered-loader knob:
 
         * 0 → L0 (titles + tags + preview, never the raw body / full
@@ -4216,15 +4280,22 @@ class MemoryStore:
             return out
 
         # --- channel 1: BM25 (FTS5) ---------------------------------
+        # ``source_filter`` reaches the *wiki* branch of the BM25
+        # channel only -- the memories branch never filtered by
+        # source (audit 2026-12-15, loop-memory 0.4.26: the memory
+        # pool is shared, and the caller asks for one source with
+        # ``source``, while ``wiki_scope`` names the wiki's
+        # visibility token).
+        wiki_value = source if wiki_scope is None else wiki_scope
         bm25_mem: list[dict] = []
         bm25_wiki: list[dict] = []
         if "memories" in include:
             bm25_mem = bm25_search(self, query, kind="memories", limit=bm25_pool,
-                                   source_filter=source,
+                                   source_filter=wiki_value,
                                    agent_id=agent_id, user_id=user_id)
         if "wiki" in include:
             bm25_wiki = bm25_search(self, query, kind="wiki", limit=bm25_pool,
-                                    source_filter=source)
+                                    source_filter=wiki_value)
         # Each result has a positive bm25 score and the row's primary key.
 
         # --- channel 2: semantic (cosine) ---------------------------
@@ -4476,7 +4547,10 @@ class MemoryStore:
 
     @staticmethod
     def _source_token(name: str) -> str:
-        return (name or '').strip().lower().replace(' ', '-')
+        # Audit 2026-12-15 (loop-memory 0.4.26): one definition, in
+        # ``retrieval.py``, so the wiki scope filter and the memory
+        # source filter cannot drift apart.
+        return source_token(name)
 
     def _hydrate_memories(self, ids: list[str], scored: list[dict], source: str | None = None,
                            t_intent: str = "any", t_conf: float = 0.0, now: float = 0.0,
@@ -4605,7 +4679,7 @@ class MemoryStore:
         # client when the caller asks for a specific source.
         if source:
             tok = self._source_token(source)
-            out = [m for m in out if (m.get("source") or "").split("/")[0] in (tok, "all")]
+            out = [m for m in out if source_matches(m.get("source"), tok)]
         out.sort(key=lambda m: -m["score"])
         return out
 

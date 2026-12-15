@@ -393,6 +393,40 @@ To reach the global namespace from MCP, say so explicitly:
 
 ---
 
+## The identity is not a content filter (audit 2026-12-15, loop-memory 0.4.26)
+
+The namespace (`agent_id` / `user_id`) is what narrows the **memories**.
+The wiki has its own visibility list (`scope`: the client tokens
+`codex` / `claude` / `hermes` / `openclaw` plus `global` and `all`).
+Those are two different jobs, and the MCP recall tool used to do them
+with one argument:
+
+```python
+# before 0.4.26
+source = arguments.get("source") or ctx_agent
+```
+
+The caller's **identity** was sent as a **content** filter. On the
+hybrid recall path that narrowed the shared memory pool to one
+watcher; on the legacy path it did not " + EM + " so the answer depended
+on which path the deployment took. The identity belongs in the
+namespace (`agent_id`, which the tool already sends), and the wiki's
+visibility token is a separate argument.
+
+The store now spells the two apart:
+
+| argument | narrows | rule |
+| --- | --- | --- |
+| `source` | the **memories** | one watcher; `codex/thread-1` counts as `codex`; applied by *both* recall paths, before the limit |
+| `wiki_scope` | the **wiki** | the visibility token; defaults to `source`, so every existing caller is unchanged |
+
+The shared pool stays shared: the watchers write global rows (a NULL
+`agent_id`) on purpose, so every agent benefits from what the others
+learned. A caller that wants one watcher's memories asks for it
+explicitly " + EM + " and both recall paths honour it the same way.
+
+---
+
 ## Upstream pattern references
 
 Patterns only — no code was copied.
@@ -409,6 +443,8 @@ Patterns only — no code was copied.
 | `rohitg00/agentmemory` | v0.9.34 (2026-11-28) | #1846 — "memories saved through a bridge that has its own `AGENT_ID` carry that agent": the identity the caller asked for is the identity the write carries |
 | `CaviraOSS/LongMemory` | v2.0.1 (2026-11-28) | #181 — scope MCP tool calls to the authenticated tenant; #171 — project-level memory isolation |
 | `thedotmack/claude-mem` | v17.1.1 (2026-11-29) | #6545 — mark the handoff *before* the request, so a refused write is not retried into a second one: the same "one operation, one row" invariant the `external_id` tuple enforces |
+| `rohitg00/agentmemory` | v0.9.35 (2026-12-06) | #1872 — "The `mem::remember` duplicate check searches only memories, so observations no longer crowd real candidates out of its top 50": one search surface, one rule — otherwise the answer depends on which channel happened to fire |
+| `thedotmack/claude-mem` | v17.3.2 (2026-12-02) | #6951 — "A full-history export can no longer overwrite your archive with an empty one": the backup must survive the act of taking it |
 
 ---
 
@@ -418,5 +454,6 @@ Patterns only — no code was copied.
 - `docs/architecture.md` — where the predicate sits in the retrieval pipeline
 - `docs/research/2026-11-15.md` — the weekly audit the read-side release came from
 - `docs/research/2026-11-22.md` — the weekly audit the write-side release came from
+- `docs/research/2026-12-15.md` — the weekly audit the recall-contract release came from
 - `docs/research/2026-11-30.md` — the weekly audit the one-rule release came from
 - `docs/transport-security.md` — who may talk to the API at all (the host guard, 0.4.24)

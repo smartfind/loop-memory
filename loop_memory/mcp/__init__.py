@@ -111,7 +111,17 @@ def tool_recall(arguments: dict[str, Any]) -> list[dict[str, Any]]:
         return [_err("missing 'query' argument")]
     store = _store()
     ctx_agent, ctx_user = _agent_context()
-    source = arguments.get("source") or ctx_agent
+    # Audit 2026-12-15 (loop-memory 0.4.26): the caller's *identity*
+    # is not a *content* filter.  ``ctx_agent`` used to be sent as the
+    # ``source`` argument, so the server narrowed the shared memory
+    # pool to one watcher -- and because the legacy and the hybrid
+    # recall path read that argument differently, the answer depended
+    # on which path the deployment took.  The identity belongs in the
+    # namespace (``agent_id``, sent below); the wiki's visibility
+    # token is a separate argument, and ``source`` now means what the
+    # caller asked for.
+    source = arguments.get("source")
+    wiki_scope = arguments.get("source") or ctx_agent
     # Audit 2026-11-15 (loop-memory 0.4.22): namespace isolation.
     # The MCP server is started once per client (Codex, Claude Code,
     # Hermes, ...), so ``LOOP_MEMORY_AGENT_ID`` / ``LOOP_MEMORY_USER_ID``
@@ -150,7 +160,7 @@ def tool_recall(arguments: dict[str, Any]) -> list[dict[str, Any]]:
             level = 1
     except (TypeError, ValueError):
         level = 1
-    r = store.recall(query, limit=limit, source=source,
+    r = store.recall(query, limit=limit, source=source, wiki_scope=wiki_scope,
                      max_chars=max_chars, level=level,
                      agent_id=agent_id, user_id=user_id)
     n_mem = len(r["memories"])
@@ -591,6 +601,13 @@ TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Free-text query"},
                 "limit": {"type": "integer", "description": "Max results (default 8, max 50)"},
+                "source": {
+                    "type": "string",
+                    "description": (
+                        "Restrict the memories to one watcher (e.g. "
+                        "\"codex\"). Omit it to search the shared pool."
+                    ),
+                },
                 "agent_id": {
                     "type": "string",
                     "description": (

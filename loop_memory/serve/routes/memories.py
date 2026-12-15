@@ -56,34 +56,46 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None) 
         until: float | None = None,
         q: str | None = None,
         limit: int = 200,
+        offset: int = 0,
     ):
-        if source:
-            rows = store.list_memories(
-                kind=kind,
-                min_score=min_score,
-                since=since,
-                until=until,
-                query=q,
-                limit=limit * 4,
-            )
-            rows = [r for r in rows if (r.source == source)]
-            rows = rows[:limit]
-        else:
-            rows = store.list_memories(
-                session_id=session_id,
-                kind=kind,
-                min_score=min_score,
-                since=since,
-                until=until,
-                query=q,
-                limit=limit,
-            )
-        # If a session_id was passed, drop the source-coded full scan and
-        # apply the session filter on top of either branch (catches the
-        # ``source=`` branch where list_memories was called without
-        # session_id so the filter didn't propagate).
-        if session_id:
-            rows = [r for r in rows if r.session_id == session_id]
+        """List memories, filtered and paged **inside** the query.
+
+        Audit 2026-12-15 (loop-memory 0.4.26): the ``source`` and
+        ``session_id`` filters used to run in Python *after* the
+        store's ``LIMIT``. The store fetched the newest ``limit * 4``
+        rows of **any** source, Python dropped the ones that did not
+        match, and the page was truncated to ``limit``. A store whose
+        newest rows came from another watcher therefore answered
+        ``?source=codex`` with **no rows at all** while hundreds of
+        matching rows sat further down -- the caller saw "there is
+        nothing here" and stopped paging.
+
+        The same lesson as the namespace predicate (audit 2026-11-15,
+        loop-memory 0.4.22): a filter belongs in the SQL, not on top
+        of the answer. Both filters are now parameters of the store
+        query, so the limit counts the rows that survived them.
+
+        ``limit`` is clamped to 1..500 like every other read route
+        (``/api/v1/memories``, ``/api/memories/page``): an unbounded
+        ``limit=-1`` used to turn into SQLite's ``LIMIT -1``, which
+        means *no limit*, and dumped the whole store.
+
+        ``offset`` is applied by the database for the same reason --
+        it has been documented on this route since 0.3.0 but was
+        silently ignored, so a client paging with it got the first
+        page forever.
+        """
+        rows = store.list_memories(
+            source=source,
+            session_id=session_id,
+            kind=kind,
+            min_score=min_score,
+            since=since,
+            until=until,
+            query=q,
+            limit=min(max(limit, 1), 500),
+            offset=max(0, offset),
+        )
         return [_memory_to_dict(m) for m in rows]
 
 

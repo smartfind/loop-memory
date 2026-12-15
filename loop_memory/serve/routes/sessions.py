@@ -27,6 +27,10 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None) 
     """
     @app.get("/api/sessions")
     def sessions(source: str | None = None, limit: int = 100):
+        # Audit 2026-12-15 (loop-memory 0.4.26): the limit is clamped
+        # like every other read route. An unbounded ``limit=-1`` used
+        # to become SQLite's ``LIMIT -1``, which means *no limit*.
+        limit = min(max(limit, 1), 500)
         return [
             _session_to_dict(s)
             for s in store.list_sessions(source=source, limit=limit)
@@ -61,6 +65,9 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None) 
 
     @app.get("/api/sessions/{session_id}/memories")
     def session_memories(session_id: str, limit: int = 1000):
+        # Same clamp as /api/sessions -- an unbounded limit meant
+        # "every memory in the store".
+        limit = min(max(limit, 1), 500)
         return [
             _memory_to_dict(m)
             for m in store.list_memories(session_id=session_id, limit=limit)

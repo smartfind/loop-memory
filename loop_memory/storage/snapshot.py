@@ -29,6 +29,7 @@ CLI / HTTP route can surface a one-line summary to the user.
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -90,9 +91,24 @@ def _list_user_tables(conn: sqlite3.Connection) -> list[str]:
 def snapshot(store: MemoryStore, out_path: str | Path) -> dict[str, Any]:
     """Write a portable SQLite snapshot of ``store`` to ``out_path``.
 
-    The file at ``out_path`` is overwritten atomically: the snapshot
-    is built in a sibling temp directory (so the WAL / -shm sidecars
-    stay scoped) and then moved into place with ``shutil.move``.
+    The file at ``out_path`` is replaced atomically.
+
+    Audit 2026-12-15 (loop-memory 0.4.26): the snapshot used to be
+    built under the *system* temp directory and then moved into place
+    with ``shutil.move`` -- after the destination had already been
+    unlinked. Two things went wrong with that. A cross-device move
+    (``TMPDIR`` on another filesystem, which is the normal setup on
+    a Linux server) is a **copy**, not a rename, and the destination
+    was already gone by then, so a copy that failed half way left the
+    user with **no backup at all** and a truncated file in its place.
+    And on a single filesystem the ``unlink`` + ``rename`` pair threw
+    away the atomicity the rename alone would have given.
+
+    The snapshot is now built in a temp directory **next to the
+    destination** (so the WAL / -shm sidecars stay scoped) and moved
+    into place with ``os.replace()``: one filesystem, one atomic
+    rename, and the archive that is already there survives every
+    failure up to the final instant.
 
     Returns a summary dict suitable for the CLI / HTTP route.
     """
@@ -100,7 +116,9 @@ def snapshot(store: MemoryStore, out_path: str | Path) -> dict[str, Any]:
     out.parent.mkdir(parents=True, exist_ok=True)
     started = time.time()
     live_path = Path(store.path).expanduser().resolve()
-    with tempfile.TemporaryDirectory(prefix="loop-memory-snapshot-") as td:
+    with tempfile.TemporaryDirectory(
+        prefix=".loop-memory-snapshot-", dir=str(out.parent)
+    ) as td:
         tmp_dir = Path(td)
         tmp = tmp_dir / out.name
         if tmp.exists():
@@ -130,9 +148,10 @@ def snapshot(store: MemoryStore, out_path: str | Path) -> dict[str, Any]:
                 table_counts[name] = src.execute(
                     f"SELECT COUNT(*) AS c FROM {name}"
                 ).fetchone()["c"]
-        if out.exists():
-            out.unlink()
-        shutil.move(str(tmp), str(out))
+        # os.replace() is atomic within a filesystem and overwrites an
+        # existing destination, so the old archive stays intact until
+        # the new one is complete.
+        os.replace(tmp, out)
     elapsed = time.time() - started
     return {
         "out_path": str(out),
@@ -171,7 +190,11 @@ def restore(store: MemoryStore, snapshot_path: str | Path) -> dict[str, Any]:
             magic_row = src.execute(
                 "SELECT v FROM schema_meta WHERE k='snapshot_magic'"
             ).fetchone()
-        except sqlite3.OperationalError:
+        except sqlite3.DatabaseError:
+            # Not a SQLite file at all -- "file is not a database" is a
+            # DatabaseError, not an OperationalError.  Both mean the
+            # same thing to the caller: this is not one of our
+            # snapshots.
             raise ValueError(
                 f"{src_path} is not a loop-memory snapshot "
                 f"(no schema_meta table)"
