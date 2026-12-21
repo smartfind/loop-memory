@@ -1,3 +1,155 @@
+## [0.4.27] - 2026-12-21
+
+### fix
+
+- **The public routes carry no account name.** Loop Memory's read-only
+  routes are **public** — no bearer token is needed — and three of them
+  answered with absolute paths:
+
+  | route | what it returned |
+  | --- | --- |
+  | `GET /api/stats` | `path` = `/Users/<name>/.loop_memory/loop_memory.db` |
+  | `GET /api/diag` | `db_path` (the same) and `cli_path` (the executable) |
+  | `GET /api/diag` | the client-discovery block: every client's config path and OpenClaw's watch paths |
+  | `GET /api/install-hooks` | the same client-discovery block |
+
+  An absolute path carries the account name and the layout of the home
+  directory. The dashboard *redacted* it client-side — with a
+  macOS-only regex, so a Linux path was never redacted at all — and the
+  tooltip carried the full path anyway.
+
+  The redaction moved to the server, in one shared place
+  (`loop_memory/security/redaction.py`): the home directory becomes
+  `~`, and the per-user temporary root becomes `<tmp>` (on macOS the
+  temp path carries a uid-derived hash, which identifies the account
+  just as the home directory does). A path outside the home directory
+  carries no account name and is left alone.
+
+  Upstream pattern references (no code copied):
+  `thedotmack/claude-mem` v17.11.0 (2026-12-16) — #7269 ("`GET
+  /api/stats` no longer returns the database file path, which exposed
+  your username and home folder layout"); `topoteretes/cognee` v1.6.15
+  (2026-12-16) — SDK-2152 ("Leave repo paths and URLs off on the local
+  server").
+
+- **The log carries no query.** `loop-memory serve` ran uvicorn with
+  its default access log, and uvicorn records the whole request line —
+  query string included:
+
+  ```
+  INFO:     127.0.0.1:57624 - "GET /api/recall?q=my%20private%20password
+  for%20the%20bank HTTP/1.1" 200 OK
+  ```
+
+  So every question the user asked the store — and every substring they
+  searched their own memories for — was written to a plain file in
+  `/tmp` in cleartext.
+
+  A redacting access formatter is now installed through uvicorn's own
+  `log_config`, so the access log keeps working exactly as before — it
+  just stops writing the user's words to disk. The parameter **names**
+  are kept (a request log that says nothing about the request is hard
+  to read) and the values are dropped:
+
+  ```
+  INFO:     127.0.0.1:57624 - "GET /api/recall?q=<redacted>&limit=<redacted>
+  HTTP/1.1" 200 OK
+  ```
+
+  Upstream pattern reference (no code copied):
+  `vectorize-io/hindsight` v1.3.3 (2026-12-18) — #7497 ("recall and
+  reflect no longer log the user's query or answer at INFO").
+
+- **The store opens on an old SQLite.** The FTS5 search mirror is
+  built with the `trigram` tokenizer, which arrived in SQLite 3.34
+  (2020-12-01). Older builds do not have it — macOS 10.15 ships
+  SQLite 3.28, macOS 11 ships 3.32, Debian 10 ships 3.31 — and
+
+  ```sql
+  CREATE VIRTUAL TABLE memories_fts USING fts5(..., tokenize = 'trigram');
+  ```
+
+  fails there with *no such tokenizer*. The schema runs before anything
+  else, so the store could not be **created**, let alone opened, and
+  the error that surfaced was the raw sqlite3 message.
+
+  The tokenizer is now chosen at run time:
+
+  ```python
+  def fts5_tokenizer() -> str:
+      if sqlite3.sqlite_version_info >= (3, 34, 0):
+          return "trigram"
+      return "unicode61"
+  ```
+
+  On an older build the store falls back to word matching instead of
+  substring matching (the LIKE backstop still covers short CJK
+  queries) and everything else keeps working. The `SCHEMA` constant
+  stays a valid, directly executable DDL — the substitution happens on
+  the way into the database — and the one-shot migration compares
+  against the *expected* tokenizer, so a fallback build does not
+  rebuild the mirror on every open.
+
+  Upstream pattern reference (no code copied):
+  `thedotmack/claude-mem` v17.5.0 (2026-12-14) — #7219 ("one database
+  update used SQL that the SQLite built into macOS 12 (3.37) doesn't
+  understand").
+
+- **A read route says what it applied.** The two recall routes had no
+  bound on `limit`, while every other read route was clamped (1..500
+  since 0.4.26). A caller asking for 100,000 rows got whatever
+  matched, with nothing in the answer to say that the request had been
+  cut short. Both routes now clamp the limit to 1..500 and report the
+  limit that was actually applied as `applied_limit`, so a short answer
+  can be told from a truncated one. The MCP tool's own clamp (50) is
+  unchanged.
+
+  Upstream pattern reference (no code copied):
+  `rohitg00/agentmemory` v0.9.38 (2026-12-18) — #1937 ("Request more
+  than 100 recall results and the response reports `applied_limit:
+  100`").
+
+### feature
+
+- **`loop-memory doctor` gained a `search_tokenizer` check** (the
+  thirteenth). It reports the FTS5 tokenizer the search mirror uses
+  and warns when the mirror is not the one this SQLite build expects
+  — so the 0.4.27 fallback is visible instead of silent.
+- **`loop_memory/security/redaction.py`** — the shared redaction
+  helpers: `redact_home()`, `redact_path()` and `redact_query()`.
+- **`GET /api/recall` and `GET /api/v1/recall` report `applied_limit`**,
+  the limit that was actually used.
+
+### test
+
+- 28 new regression cases in
+  `tests/test_redaction_and_sqlite_compat_2026_12_21.py`. **13 of them
+  fail against 0.4.26**, so they pin the defects rather than the
+  implementation. They cover: the redaction helpers, the public routes
+  (the stats path, the diag paths, the client config paths, and a
+  sweep of *every* public route for the home directory), the
+  access-log formatter (the parameter names kept, the values dropped),
+  the recall limit (bounded, and the applied limit reported), the
+  SQLite fallback (the store opens on a simulated 3.32, the mirror is
+  not rebuilt on every open, the fallback is recorded) and the
+  doctor's `search_tokenizer` check. Suite at **1257 passed / 4
+  skipped**.
+
+### doc
+
+- `docs/research/2026-12-21.md` — the weekly audit this release came
+  from: 883 releases across 16 of the 31 watched repositories, the
+  release bodies read in full, and the adopt / defer / reject
+  decisions.
+- `docs/api.md` — the conventions now state that the public routes
+  carry no absolute path and that the access log carries no query
+  value; the `/api/stats`, `/api/diag`, `/api/install-hooks`,
+  `/api/recall` and `/api/v1/recall` rows state the redaction, the
+  bound and the applied limit.
+- `docs/architecture.md` — a new *what leaves the machine is less than
+  what entered it* section: the redaction, the log, the SQLite
+  fallback and the recall bound.
+
 ## [0.4.26] - 2026-12-15
 
 ### fix

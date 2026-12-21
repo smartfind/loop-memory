@@ -825,6 +825,97 @@ the namespace (`agent_id`, which was already doing that job), and the
 shared memory pool stays shared -- the watchers write global rows on
 purpose, so every agent benefits from what the others learned.
 
+## What leaves the machine is less than what entered it (audit 2026-12-15, loop-memory 0.4.27)
+
+Four defects, one theme: *the public surface must not carry more than
+the caller needs, and the store has to open everywhere the project
+claims to run.*
+
+### The public routes carry no account name
+
+The read-only routes are **public** — no bearer token is needed — and
+three of them answered with absolute paths: `/api/stats` returned the
+store's path, `/api/diag` returned that path plus the CLI path, and
+both `/api/diag` and `/api/install-hooks` returned the
+client-discovery block with every client's config path
+(`~/.codex/config.toml`, `~/.claude/settings.json`,
+`~/.hermes/mcp.json`) and OpenClaw's watch paths.
+
+An absolute path carries the account name and the layout of the home
+directory. The dashboard redacted it *client-side*, with a macOS-only
+regex, and the tooltip carried the full path anyway.
+
+The redaction moved to the server, in one shared place
+(`loop_memory/security/redaction.py`):
+
+| helper | what it does |
+| --- | --- |
+| `redact_home(path)` | the home directory becomes `~` |
+| `redact_path(path)` | the home directory **and** the per-user temporary root (`<tmp>`) — on macOS the temp path carries a uid-derived hash, which identifies the account just as the home directory does |
+| `redact_query(full_path)` | the query parameter **names** are kept, the values are dropped |
+
+A path outside the home directory carries no account name and is left
+alone.
+
+### The log carries no query
+
+`loop-memory serve` ran uvicorn with its default access log, and
+uvicorn records the whole request line — query string included:
+
+```
+INFO:     127.0.0.1:57624 - "GET /api/recall?q=my%20private%20password
+for%20the%20bank HTTP/1.1" 200 OK
+```
+
+Every question the user asked the store, and every substring they
+searched their own memories for, was written to a plain file in
+`/tmp` in cleartext.
+
+A redacting access formatter is now installed through uvicorn's own
+`log_config`, so the access log keeps working exactly as before:
+
+```
+INFO:     127.0.0.1:57624 - "GET /api/recall?q=<redacted>&limit=<redacted>
+HTTP/1.1" 200 OK
+```
+
+### The store opens on an old SQLite
+
+The FTS5 search mirror is built with the `trigram` tokenizer, which
+arrived in SQLite 3.34 (2020-12-01). Older builds do not have it —
+macOS 10.15 ships 3.28, macOS 11 ships 3.32, Debian 10 ships 3.31 —
+and `CREATE VIRTUAL TABLE ... tokenize='trigram'` fails there with
+*no such tokenizer*. The schema runs before anything else, so the
+store could not be **created**, let alone opened.
+
+The tokenizer is now chosen at run time:
+
+```python
+def fts5_tokenizer() -> str:
+    if sqlite3.sqlite_version_info >= (3, 34, 0):
+        return "trigram"
+    return "unicode61"
+```
+
+On an older build the store falls back to word matching instead of
+substring matching (the LIKE backstop still covers short CJK queries)
+and everything else keeps working. The `SCHEMA` constant stays a
+valid, directly executable DDL — the substitution happens on the way
+into the database — and the one-shot migration compares against the
+*expected* tokenizer, so a fallback build does not rebuild the mirror
+on every open.
+
+The fallback is **visible**: `loop-memory doctor` gained a
+`search_tokenizer` check (the thirteenth) that reports the tokenizer
+in use and warns when the mirror is not the one this build expects.
+
+### A read route says what it applied
+
+The two recall routes had no bound on `limit`, while every other read
+route was clamped (1..500 since 0.4.26). Both now clamp the limit
+and report the limit that was actually applied as `applied_limit`,
+so a short answer can be told from a truncated one.
+
 ## Request lifecycle
 
 ```mermaid
@@ -859,8 +950,18 @@ sequenceDiagram
 
 ## Testing
 
-- **1229 tests across 86 files** (1229 passed / 4 skipped; all run via
+- **1257 tests across 87 files** (1257 passed / 4 skipped; all run via
   `pytest -q`), pinned by:
+  - 28 new in 0.4.27 -- `tests/test_redaction_and_sqlite_compat_2026_12_21.py`.
+    **13 of them fail against 0.4.26**, so they pin the defects rather
+    than the implementation: the redaction helpers, the public routes
+    (the stats path, the diag paths, the client config paths, and a
+    sweep of *every* public route for the home directory), the
+    access-log formatter (the parameter names kept, the values
+    dropped), the recall limit (bounded, and the applied limit
+    reported), the SQLite fallback (the store opens on a simulated
+    3.32, the mirror is not rebuilt on every open, the fallback is
+    recorded) and the doctor's `search_tokenizer` check.
   - 37 new in 0.4.26 -- `tests/test_read_filters_and_snapshot_2026_12_15.py`
     (27) and `tests/test_recall_channels_2026_12_15.py` (10). **23 of
     them fail against 0.4.25**, so they pin the defects rather than

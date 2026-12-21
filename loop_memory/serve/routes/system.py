@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from ...serve.handlers import pipeline_stage_items
 from ...serve.handlers import pipeline_dashboard
 from ...cli._common import DEFAULT_DB
+from ...security.redaction import redact_path
 
 from ...storage.sqlite_store import MemoryStore
 from ._shared import _memory_to_dict, _export_safe_segment
@@ -36,6 +37,29 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None,
     """
     if static_dir is None:
         static_dir = Path(__file__).parent.parent / "static"
+
+    def _redact_path_values(value):
+        """Redact every absolute path inside a JSON-ish value.
+
+        Audit 2026-12-15 (loop-memory 0.4.27): the client-discovery
+        block reports where each client keeps its config -- all of
+        them under the home directory -- so it carried the account
+        name and the home layout on a **public** route.  ``redact_path``
+        only rewrites a path that is under the home directory or the
+        per-user temporary root, and leaves everything else alone.
+        """
+        if isinstance(value, str):
+            if value.startswith(("/", "\\")) or (
+                len(value) > 2 and value[1] == ":"
+            ):
+                return redact_path(value)
+            return value
+        if isinstance(value, list):
+            return [_redact_path_values(v) for v in value]
+        if isinstance(value, dict):
+            return {k: _redact_path_values(v) for k, v in value.items()}
+        return value
+
     @app.get("/api/healthz")
     def healthz():
         """Liveness probe.
@@ -271,7 +295,10 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None,
             return {"ok": False, "error": str(e), "clients": {}}
         return {
             "ok": True,
-            "clients": clients,
+            # Audit 2026-12-15 (loop-memory 0.4.27): this route is
+            # public, so the client config paths (all of them under
+            # the home directory) are redacted here too.
+            "clients": _redact_path_values(clients),
             "configured_count": sum(1 for c in clients.values() if c.get("mcp_configured")),
             "installed_count":  sum(1 for c in clients.values() if c.get("installed")),
         }
@@ -357,11 +384,16 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None,
             n_ent = store.count_entities()
         except Exception:
             n_mem = n_sess = n_wiki = n_ent = 0
-        clients = _detect_clients()
+        clients = _redact_path_values(_detect_clients())
         return {
             "cli_on_path": cli_path is not None,
-            "cli_path": cli_path,
-            "db_path": str(_Path(DEFAULT_DB)),
+            # Audit 2026-12-15 (loop-memory 0.4.27): an absolute path
+            # carries the account name and the home-directory layout,
+            # and ``/api/diag`` is a **public** route -- no bearer token
+            # needed.  The home directory becomes ``~``; the CLI path
+            # is redacted the same way.
+            "cli_path": redact_path(cli_path) if cli_path else None,
+            "db_path": redact_path(str(_Path(DEFAULT_DB))),
             "db_exists": _Path(DEFAULT_DB).exists(),
             "server_running": server_running,
             "clients": clients,
@@ -457,6 +489,11 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None,
         wanted = tuple(s.strip() for s in include.split(",") if s.strip())
         if not wanted:
             wanted = ("memories", "wiki", "entities")
+        # Audit 2026-12-15 (loop-memory 0.4.27): a bounded limit like
+        # every other read route, and the limit that was actually
+        # applied reported back, so a caller can tell a short answer
+        # from a truncated one.
+        limit = min(max(limit, 1), 500)
         # Coerce max_chars to ``int | None`` so the route accepts
         # ``?max_chars=`` (empty) and ``?max_chars=0`` as "no cap".
         if max_chars is not None:
@@ -537,6 +574,7 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None,
             "as_of": as_of,
             "max_chars": max_chars,
             "latest_only": bool(latest_only),
+            "applied_limit": limit,
         }
 
 

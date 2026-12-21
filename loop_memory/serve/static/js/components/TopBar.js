@@ -51,7 +51,11 @@ export const TopBar = defineComponent({
       const parts = full.split('/').filter(Boolean);
       const name = parts.pop() || full;
       const rawDir = '/' + parts.join('/');
-      const dir = rawDir.replace(/^\/Users\/[^/]+/, '~') || '/';
+      // The server redacts the home directory itself (0.4.27); the
+      // client-side rule only covers an older server.
+      const dir = rawDir.startsWith('/~')
+        ? rawDir.slice(1)
+        : (rawDir.replace(/^\/Users\/[^/]+/, '~') || '/');
       return { full, name, dir };
     });
 

@@ -1,5 +1,5 @@
-"""Regression tests for ``loop-memory doctor`` -- 12-check store-health
-diagnostic (audit 2026-10-12; 12 since 0.4.24 added ``host_guard``).
+"""Regression tests for ``loop-memory doctor`` -- 13-check store-health
+diagnostic (audit 2026-10-12; 13 since 0.4.27 added ``search_tokenizer``).
 
 Pattern adopted from ``cortexkit/magic-context doctor`` (MIT, 2026-10-12)
 plus ``dsh-memento`` write-approval-gate.  Stdlib-only -- we re-implement
@@ -92,19 +92,20 @@ class DoctorDataclassShapeTests(unittest.TestCase):
         self.assertEqual(d["status"], "info")
         self.assertEqual(d["details"], {"k": "v"})
 
-    def test_checks_constant_lists_12_functions(self) -> None:
+    def test_checks_constant_lists_13_functions(self) -> None:
         # The CHECKS list is the canonical "what the doctor does"
-        # surface -- it must have exactly 12 entries (audit 2026-10-12;
+        # surface -- it must have exactly 13 entries (audit 2026-10-12;
         # 11 since 0.4.21 added ``plaintext_exposure``, 12 since 0.4.24
-        # added ``host_guard``).
-        self.assertEqual(len(doctor.CHECKS), 12)
+        # added ``host_guard``, 13 since 0.4.27 added
+        # ``search_tokenizer``).
+        self.assertEqual(len(doctor.CHECKS), 13)
 
 
 # --------------------------------------------------------------------- per-check
 
 
 class DoctorPerCheckTests(unittest.TestCase):
-    """Each of the 12 checks must run against a real MemoryStore and return a DoctorCheck."""
+    """Each of the 13 checks must run against a real MemoryStore and return a DoctorCheck."""
 
     def setUp(self) -> None:
         self.store, self.tmp = _new_store()
@@ -254,7 +255,7 @@ class DoctorCliTests(unittest.TestCase):
         out = doctor.render_json(checks)
         data = json.loads(out)
         self.assertIsInstance(data, list)
-        self.assertEqual(len(data), 12)
+        self.assertEqual(len(data), 13)
 
     def test_human_output_contains_summary(self) -> None:
         checks = doctor.run_checks(self.store)

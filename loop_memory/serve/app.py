@@ -540,6 +540,56 @@ def create_app(store: MemoryStore, static_dir: Path | None = None, scheduler=Non
 _memory_to_dict = memory_to_dict
 _session_to_dict = session_to_dict
 
+def _redacted_log_config() -> dict:
+    """uvicorn's logging config with a **redacting** access formatter.
+
+    Audit 2026-12-15 (loop-memory 0.4.27).  Uvicorn's access log
+    records the whole request line, query string included::
+
+        INFO: 127.0.0.1:57624 - "GET /api/recall?q=my private password
+        HTTP/1.1" 200 OK
+
+    so every question the user asked the memory store -- and every
+    substring they searched their own memories for -- was written to
+    the server log in cleartext.  The log file is a plain file in
+    ``/tmp``; the words in it are the user's own.
+
+    The parameter **names** are kept (a request log that says nothing
+    about which parameters were used is hard to read) and the values
+    are dropped.  Same lesson as upstream: hindsight v1.3.3 (#7497)
+    stopped logging the user's query at INFO.
+
+    uvicorn is an optional dependency (the ``serve`` extra), so the
+    formatter is defined here rather than at module level.
+    """
+    import copy
+    import logging
+    import uvicorn.config
+    import uvicorn.logging
+
+    from ..security.redaction import redact_query
+
+    class RedactedAccessFormatter(uvicorn.logging.AccessFormatter):
+        """uvicorn's access formatter with the query values dropped."""
+
+        def formatMessage(self, record: logging.LogRecord) -> str:
+            args = getattr(record, "args", None)
+            if isinstance(args, tuple) and len(args) == 5:
+                client, method, full_path, version, status = args
+                record = logging.makeLogRecord(record.__dict__)
+                record.args = (
+                    client, method, redact_query(full_path), version, status,
+                )
+            return super().formatMessage(record)
+
+    cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    cfg["formatters"]["access"] = {
+        "()": RedactedAccessFormatter,
+        "fmt": '%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s',
+    }
+    return cfg
+
+
 def serve(
     db_path: str,
     host: str = "127.0.0.1",
@@ -574,4 +624,7 @@ def serve(
         log.warning("could not start LLM consolidator scheduler: %s", e)
         app.state.scheduler = None
 
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    # Audit 2026-12-15 (loop-memory 0.4.27): the access log keeps
+    # the user's query strings out of the server log.
+    uvicorn.run(app, host=host, port=port, log_level="info",
+                 log_config=_redacted_log_config())

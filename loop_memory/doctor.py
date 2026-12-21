@@ -673,6 +673,80 @@ def _check_host_guard(store: Any) -> DoctorCheck:
     )
 
 
+def _check_search_tokenizer(store: Any) -> DoctorCheck:
+    """The FTS5 tokenizer the store's search mirror actually uses.
+
+    Audit 2026-12-15 (loop-memory 0.4.27).  The mirror is built with
+    the ``trigram`` tokenizer (SQLite >= 3.34), which is what makes
+    substring search over CJK text work without an external ICU build.
+    On an older SQLite build -- macOS 10.15 ships 3.28, macOS 11 ships
+    3.32, Debian 10 ships 3.31 -- the store now falls back to
+    ``unicode61`` instead of dying on "no such tokenizer".  The store
+    opens and everything else works, but the search is weaker, and the
+    operator should know that.
+    """
+    from .storage.sqlite_store import fts5_tokenizer
+    expected = fts5_tokenizer()
+    try:
+        with store._conn() as c:  # type: ignore[attr-defined]
+            row = c.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' "
+                "AND name='memories_fts'"
+            ).fetchone()
+    except Exception as e:
+        return DoctorCheck(
+            name="search_tokenizer",
+            status=STATUS_INFO,
+            message=f"could not read the search mirror: {e}",
+        )
+    sql = (row[0] if row else "") or ""
+    if not sql:
+        return DoctorCheck(
+            name="search_tokenizer",
+            status=STATUS_INFO,
+            message="no FTS5 search mirror in this store yet",
+        )
+    if expected in sql:
+        return DoctorCheck(
+            name="search_tokenizer",
+            status=STATUS_OK,
+            message=(
+                f"the search mirror uses the '{expected}' tokenizer "
+                "(substring search over CJK text works)"
+            ),
+        )
+    if "unicode61" in sql and expected == "trigram":
+        # A store that was built on an older SQLite and opened again
+        # here: the one-shot migration rebuilds the mirror on the next
+        # open, so the fix is simply to open it.
+        return DoctorCheck(
+            name="search_tokenizer",
+            status=STATUS_WARN,
+            message=(
+                "the search mirror still uses the legacy 'unicode61' "
+                "tokenizer — substring search over CJK text does not work "
+                "until the mirror is rebuilt"
+            ),
+            fix_hint=(
+                "open the store once (any `loop-memory` command) — the "
+                "migration rebuilds the mirror with 'trigram'"
+            ),
+        )
+    return DoctorCheck(
+        name="search_tokenizer",
+        status=STATUS_WARN,
+        message=(
+            f"the search mirror uses a tokenizer this SQLite cannot "
+            f"provide ('{expected}' was expected) — keyword search "
+            "still works, but substring search over CJK text does not"
+        ),
+        fix_hint=(
+            "open the store on a host with SQLite >= 3.34 (or reinstall "
+            "the package there) to get the trigram tokenizer back"
+        ),
+    )
+
+
 CHECKS: tuple[Callable[[Any], DoctorCheck], ...] = (
     _check_db_exists,
     _check_db_integrity,
@@ -686,6 +760,7 @@ CHECKS: tuple[Callable[[Any], DoctorCheck], ...] = (
     _check_recall_paths_works,
     _check_plaintext_exposure,
     _check_host_guard,
+    _check_search_tokenizer,
 )
 
 

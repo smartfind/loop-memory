@@ -371,6 +371,11 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None) 
         wanted = tuple(s.strip() for s in include.split(",") if s.strip())
         if not wanted:
             wanted = ("memories", "wiki", "entities")
+        # Audit 2026-12-15 (loop-memory 0.4.27): a bounded limit like
+        # every other read route, and the limit that was actually
+        # applied reported back, so a caller can tell a short answer
+        # from a truncated one.
+        limit = min(max(limit, 1), 500)
         # Audit 2026-11-15 (loop-memory 0.4.22): a blank namespace
         # means "not specified" -- never "match nothing".
         agent_id = (agent_id or "").strip() or None
@@ -418,6 +423,7 @@ def register(app: FastAPI, store: MemoryStore, scheduler: Optional[Any] = None) 
             "temporal_intent": r.get("temporal_intent", "any"),
             "temporal_confidence": r.get("temporal_confidence", 0.0),
             "latest_only": bool(latest_only),
+            "applied_limit": limit,
         }
 
 

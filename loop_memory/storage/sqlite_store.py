@@ -32,6 +32,7 @@ import uuid
 # dependency on .retrieval during package import; the helpers used by
 # _hydrate_* are imported here for the same reason.
 from .identity import claim_signature, identity_tokens  # noqa: E402
+from ..security.redaction import redact_path  # noqa: E402
 from .retrieval import (  # noqa: E402
     source_matches,
     source_token,
@@ -44,6 +45,33 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 log = logger
+
+
+def fts5_tokenizer() -> str:
+    """The FTS5 tokenizer this SQLite build can actually provide.
+
+    ``trigram`` arrived in SQLite 3.34 (2020-12-01) and is what gives
+    substring search over CJK text without an external ICU build. Older
+    builds do not have it: macOS 10.15 ships SQLite 3.28, macOS 11
+    ships 3.32, Debian 10 ships 3.31 -- and
+    ``CREATE VIRTUAL TABLE ... tokenize='trigram'`` fails there with
+    *no such tokenizer*, taking the whole store down with it, because
+    the schema runs before anything else.
+
+    On those builds the store falls back to ``unicode61``: word
+    matching instead of substring matching (the LIKE backstop still
+    covers short CJK queries), but the store opens and every other
+    feature keeps working.
+
+    Upstream pattern reference (no code copied):
+    ``thedotmack/claude-mem`` v17.5.0 (2026-12-14) -- #7219: "one
+    database update used SQL that the SQLite built into macOS 12
+    (3.37) doesn't understand. Setup ended with an HTTP 503 and the
+    worker logged `near \">>\": syntax error`".
+    """
+    if sqlite3.sqlite_version_info >= (3, 34, 0):
+        return "trigram"
+    return "unicode61"
 
 
 SCHEMA = """
@@ -1272,6 +1300,24 @@ class MemoryStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _schema_sql() -> str:
+        """The DDL with the FTS5 tokenizer *this* SQLite can provide.
+
+        Audit 2026-12-15 (loop-memory 0.4.27): the tokenizer is chosen
+        at run time, not baked into the schema string, so a build
+        without ``trigram`` (SQLite < 3.34) still opens a store
+        instead of dying on "no such tokenizer".
+
+        The ``SCHEMA`` constant itself keeps a valid, directly
+        executable DDL -- the substitution happens here, on the way
+        into the database.
+        """
+        return SCHEMA.replace(
+            "tokenize = 'trigram'",
+            f"tokenize = '{fts5_tokenizer()}'",
+        )
+
     def _init_schema(self) -> None:
         # All `CREATE TABLE IF NOT EXISTS` runs every time so we can
         # add new tables without a manual migration step. Then upsert
@@ -1283,11 +1329,20 @@ class MemoryStore:
             # safely check + add the few columns that aren't covered
             # by ``CREATE TABLE IF NOT EXISTS`` (SQLite has no
             # ``ADD COLUMN IF NOT EXISTS``).
-            c.executescript(SCHEMA)
+            c.executescript(self._schema_sql())
             c.execute(
                 "INSERT INTO schema_meta(k,v) VALUES('version',?) "
                 "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                 (self.SCHEMA_VERSION,),
+            )
+            # Audit 2026-12-15 (loop-memory 0.4.27): record which
+            # tokenizer the search mirror ended up with, so the state
+            # is inspectable (``doctor`` reads the mirror itself, but
+            # this row survives a rebuild).
+            c.execute(
+                "INSERT INTO schema_meta(k,v) VALUES('fts5_tokenizer',?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (fts5_tokenizer(),),
             )
             cols = {row["name"] for row in c.execute("PRAGMA table_info(wiki_pages)").fetchall()}
             if "scope" not in cols:
@@ -1440,6 +1495,12 @@ class MemoryStore:
             # ``trigram`` token, drop the FTS mirrors + their sync
             # triggers, then re-run the DDL (which will now create
             # them fresh) and re-backfill from the source tables.
+            # Audit 2026-12-15 (loop-memory 0.4.27): the expected
+            # tokenizer is the one *this* SQLite can provide, so the
+            # check below compares against that and not against a
+            # hard-coded "trigram" (which would rebuild the mirror on
+            # every open on an older build).
+            expected_tokenizer = fts5_tokenizer()
             needs_fts_rebuild = False
             for tbl in ("memories_fts", "wiki_fts"):
                 row = c.execute(
@@ -1447,14 +1508,16 @@ class MemoryStore:
                 ).fetchone()
                 sql = row[0] if row else None
                 # Two triggers force a rebuild:
-                #   1. tokenizer isn't ``trigram`` (legacy unicode61)
+                #   1. the tokenizer is not the expected one (a legacy
+                #      ``unicode61`` mirror on a build that has
+                #      ``trigram``, or the other way round)
                 #   2. table is ``content=''`` (contentless) — that
                 #      forbids DELETE, which breaks the cascade path
                 #      from ``delete_session`` / ``delete_memory``.
                 if sql is None:
                     needs_fts_rebuild = True
                     break
-                if "trigram" not in sql:
+                if expected_tokenizer not in sql:
                     needs_fts_rebuild = True
                     break
                 if "content=''" in sql:
@@ -1471,7 +1534,7 @@ class MemoryStore:
                 # Re-run the DDL — now the FTS CREATE statements will
                 # actually take effect (because the tables are gone)
                 # and the triggers will be re-created.
-                c.executescript(SCHEMA)
+                c.executescript(self._schema_sql())
                 # Backfill from the source tables. The triggers will
                 # take over from this point on.
                 n_mem = c.execute("SELECT COUNT(*) c FROM memories").fetchone()["c"]
@@ -1492,7 +1555,7 @@ class MemoryStore:
                 c.execute(
                     "INSERT INTO schema_meta(k,v) VALUES('fts5_tokenizer',?) "
                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                    ("trigram",),
+                    (expected_tokenizer,),
                 )
 
             # Audit 2026-09-27: DB-level audit_log triggers. Idempotent.
@@ -6452,7 +6515,12 @@ class MemoryStore:
                 "avg_score": round(avg, 4),
                 "audit_log": n_audit,
                 "audit_triggers": n_trig,
-                "path": str(self.path),
+                # Audit 2026-12-15 (loop-memory 0.4.27): the
+                # absolute path carries the account name and the
+                # home-directory layout, and ``/api/stats`` is a
+                # **public** route -- no bearer token needed.  The
+                # home directory becomes ``~``.
+                "path": redact_path(self.path),
                 "db_size_bytes": self.db_size_bytes(),
             }
 
