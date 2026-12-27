@@ -41,6 +41,8 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from ..storage.atomic_write import atomic_writer, write_text_atomic
 from typing import Any
 
 from ..storage.sqlite_store import MemoryStore
@@ -126,7 +128,7 @@ def export_bundle(
     # memories.jsonl — one per row
     mem_path = out / "memories.jsonl"
     n_mem = 0
-    with mem_path.open("w", encoding="utf-8") as f:
+    with atomic_writer(mem_path) as f:
         # Walk the rows in created_at DESC so the diff is readable
         rows = store.list_memories(
             limit=100_000, agent_id=agent_id, user_id=user_id,
@@ -141,22 +143,22 @@ def export_bundle(
     # graph.json
     ents_rows = list(_iter_entities(store))
     rels_rows = list(_iter_relations(store))
-    (out / "graph.json").write_text(
+    write_text_atomic(
+        out / "graph.json",
         json.dumps(
             {"entities": ents_rows, "relations": rels_rows},
             ensure_ascii=False, indent=2,
         ),
-        encoding="utf-8",
     )
 
     # sessions.json
     sessions = store.list_sessions(limit=10000)
-    (out / "sessions.json").write_text(
+    write_text_atomic(
+        out / "sessions.json",
         json.dumps(
             {"sessions": [s.__dict__ if hasattr(s, "__dict__") else dict(s) for s in sessions]},
             ensure_ascii=False, indent=2,
         ),
-        encoding="utf-8",
     )
 
     # meta.json
@@ -173,9 +175,9 @@ def export_bundle(
         "graph_entities": len(ents_rows),
         "graph_relations": len(rels_rows),
     }
-    (out / "meta.json").write_text(
+    write_text_atomic(
+        out / "meta.json",
         json.dumps(meta, ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
 
     # INDEX.md
@@ -191,7 +193,7 @@ def export_bundle(
         "- [meta.json](./meta.json) — bundle metadata",
         "- [pages/](./pages/) — one Markdown file per wiki page",
     ]
-    (out / "INDEX.md").write_text("\n".join(index_lines) + "\n", encoding="utf-8")
+    write_text_atomic(out / "INDEX.md", "\n".join(index_lines) + "\n")
 
     elapsed = (time.time() - t0) * 1000
     return ExportReport(
@@ -264,7 +266,7 @@ def write_memory_md(
                 for fact in kf:
                     fm.append(f"- {fact}")
             fm.append("")
-    out.write_text("\n".join(fm) + "\n", encoding="utf-8")
+    write_text_atomic(out, "\n".join(fm) + "\n")
     return str(out)
 
 
@@ -486,7 +488,7 @@ def _write_page_file(pages_dir: Path, p: dict[str, Any]) -> str:
     fm.append((p.get("body") or "").rstrip())
     fm.append("")
     path = pages_dir / f"{slug}.md"
-    path.write_text("\n".join(fm), encoding="utf-8")
+    write_text_atomic(path, "\n".join(fm))
     return str(path)
 
 

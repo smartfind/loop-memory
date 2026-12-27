@@ -1,3 +1,160 @@
+## [0.4.28] - 2026-12-21
+
+### fix
+
+- **A fact keeps its sign.** The claim signature — the key that decides
+  whether two rows state the same fact — reads the comparison
+  operators and the numbers out of a text, and the numbers were read
+  *without their sign*:
+
+  ```python
+  # before 0.4.28
+  _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+  ```
+
+  So "the retry budget is -1 when the queue is empty" and "the retry
+  budget is 1 when the queue is empty" had the **same** signature
+  (`num:1`), the near-duplicate fold kept only the newer one, and the
+  agent was told the opposite value — with nothing to notice. The
+  recall tokenizer drops the sign (it has no notion of punctuation),
+  so the signature has to carry it.
+
+  The same hole swallowed the **dashes of a long option**: "--verbose"
+  and "verbose" tokenised alike and were folded as one fact.
+
+  The signature now keeps everything the tokenizer throws away:
+
+  | helper | what it carries |
+  | --- | --- |
+  | `comparison_operators(text)` | `>=` `<=` `!=` `=` `<` `>` (since 0.4.25) |
+  | `numeric_literals(text)` | the numbers **with their sign** (since 0.4.28) |
+  | `long_options(text)` | the long options — `--verbose` is not `verbose` (since 0.4.28) |
+
+  A sign counts only when it is attached to the digits and not
+  preceded by a word character, so "version-2" contributes the number
+  2 and "a - 1" contributes 1. The 0.4.25 rules (the comparison
+  operators, the plain near-duplicate fold) are unchanged.
+
+  Upstream pattern reference (no code copied):
+  `thedotmack/claude-mem` v17.19.0 (2026-12-21) -- #7685 ("Notes
+  that differ only by a minus sign or a long option, such as `-1` and
+  `1`, are no longer merged").
+
+- **One unit, whatever the caller passes.** The timestamps a *caller*
+  sets are taken at face value, so a caller that passed milliseconds
+  — the JavaScript `Date.now()` reflex — stored a row a thousand times
+  too far in the future. Nothing warned about it, because a
+  millisecond timestamp is a perfectly valid float. The row simply:
+
+  * sorted to the **front** of every ordering (the cursor walk, the
+    list, the "newest" queries);
+  * **won** the `latest_only` fold even when it was older in reality,
+    so the answer to "what is the retry budget?" was the opposite
+    value; and
+  * lived a thousand times longer than its TTL asked for.
+
+  The unit is normalised **once**, at the write boundary
+  (`loop_memory/storage/epochs.py`): a value that cannot be epoch
+  seconds is divided down until it can be — at most three steps, so
+  milliseconds, microseconds and nanoseconds all become seconds, and a
+  seconds timestamp is left exactly as it was. The threshold is
+  `1e11`, which is the year 5138 in seconds and 1973 in milliseconds,
+  so a far-future date in seconds is untouched.
+
+  Upstream pattern references (no code copied):
+  `thedotmack/claude-mem` v17.20.0 (2026-12-21) -- #7728, #7731,
+  #7765, #7766, #7783, #7791 ("Records saved in seconds and records
+  saved in milliseconds are compared as the same moment").
+
+- **A bundle is not written through someone else's link.** Both
+  exporters wrote their files with `open(path, "w")`, and `open()`
+  **follows a symlink**. The bundle is written at predictable names
+  (`MEMORY.md`, `index.md`, `pages/<slug>.md`), so a symlink planted
+  at one of them received the content and the export wrote wherever
+  the link pointed. Reproduced before the fix: a link at `MEMORY.md`
+  pointing at an unrelated file received the whole bundle.
+
+  `loop_memory/storage/atomic_write.py` writes through an
+  **unpredictable temporary file** in the same directory and then
+  `os.replace()`s it into place: `os.replace` **replaces** the
+  destination path (a symlink there is removed, not followed), the
+  file appears whole or not at all, and the temporary name is created
+  with `O_EXCL` (a link planted at *that* name cannot be followed
+  either) and with mode `0666`, so the process umask still decides
+  the permissions exactly as a plain write would.
+
+  Upstream pattern reference (no code copied):
+  `thedotmack/claude-mem` v17.20.3 (2026-12-23) -- #7958 ("written
+  through an unpredictable temp file, so a planted symlink is not
+  followed").
+
+- **A page does not sort the whole table.** The recall orders by
+  `(score, importance, created_at)` and the LIKE backstop by
+  `(importance, created_at)`. With only single-column indexes SQLite
+  had no index to answer either order, so **every** recall sorted
+  **every matching row** into a temporary B-tree — on disk, for every
+  call:
+
+  ```
+  SCAN m
+  USE TEMP B-TREE FOR ORDER BY
+  ```
+
+  Four composite indexes (`idx_mem_rank`, `idx_mem_imp_rank`,
+  `idx_wiki_rank`, `idx_entities_rank`) answer the four orders
+  directly, so the recall walks the index and stops at the limit. On
+  the live store the common query went from 2.7 ms to 0.2 ms and the
+  hybrid recall from 9.2 ms to 8.0 ms; the point is not the
+  milliseconds today but the **disk spill**, which grows with the
+  store.
+
+  The plans of the *other* hot queries (the list, the cursor, the slot
+  lookup, the signal and mention joins) were checked against the new
+  indexes and are unchanged.
+
+  Upstream pattern references (no code copied):
+  `thedotmack/claude-mem` v17.20.3 (2026-12-23) -- #7944, #7947 ("Two
+  queries that ran on every context refresh no longer spill sort data
+  to disk. One user measured about 900 GB of writes a day").
+
+### feature
+
+- **`loop_memory/storage/epochs.py`** — the shared epoch unit rule
+  (`normalise_epoch()`), used by every write that takes a
+  caller-supplied timestamp.
+- **`loop_memory/storage/atomic_write.py`** — the shared
+  symlink-safe writer (`atomic_writer()`, `write_text_atomic()`), used
+  by both exporters.
+
+### test
+
+- 26 new regression cases in
+  `tests/test_claims_epochs_and_exports_2026_12_27.py`. **13 of them
+  fail against 0.4.27**, so they pin the defects rather than the
+  implementation. They cover: the claim signature (the sign, the long
+  option, a hyphenated word that is not a negative number), the fold
+  end to end (opposite signed numbers stay apart, the 0.4.25 operator
+  rule and the plain paraphrase fold still behave), the export
+  symlinks (both exporters, the page files, the atomic replacement, no
+  leftover temporary file), the epoch unit (seconds, milliseconds,
+  microseconds, nanoseconds, the fold and the cursor order, the
+  session timestamps) and the recall plans (no temp B-tree, the rank
+  indexes). Suite at **1283 passed / 4 skipped**.
+
+### doc
+
+- `docs/research/2026-12-27.md` -- the weekly audit this release came
+  from: 477 releases across 14 of the 31 watched repositories, the
+  release bodies read in full, and the adopt / defer / reject
+  decisions (including why the secret redaction, the write receipt and
+  the queue-status fix were deferred).
+- `docs/api.md` -- the `created_at` parameter states that the value is
+  epoch **seconds** and that a millisecond value is normalised; the
+  OKF export row states the symlink-safe write.
+- `docs/architecture.md` -- a new *a fact keeps its sign, a timestamp
+  keeps its unit* section: the claim signature, the epoch unit, the
+  atomic writer and the recall indexes.
+
 ## [0.4.27] - 2026-12-21
 
 ### fix

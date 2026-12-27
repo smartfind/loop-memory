@@ -31,6 +31,8 @@ import uuid
 # Local imports are deferred inside recall_hybrid() to avoid a circular
 # dependency on .retrieval during package import; the helpers used by
 # _hydrate_* are imported here for the same reason.
+from .atomic_write import write_text_atomic  # noqa: E402
+from .epochs import normalise_epoch  # noqa: E402
 from .identity import claim_signature, identity_tokens  # noqa: E402
 from ..security.redaction import redact_path  # noqa: E402
 from .retrieval import (  # noqa: E402
@@ -1484,6 +1486,37 @@ class MemoryStore:
                 "CREATE INDEX IF NOT EXISTS idx_mem_created_id "
                 "ON memories(created_at, id)"
             )
+            # Audit 2026-12-21 (loop-memory 0.4.28): the recall query
+            # orders by (score, importance, created_at).  With only the
+            # single-column indexes SQLite had no index to answer that
+            # order, so every recall sorted **every matching row** into
+            # a temporary B-tree -- the disk spill that upstream
+            # measured at hundreds of gigabytes a day.  The composite
+            # index answers the order directly, so the recall walks the
+            # index and stops at the limit.
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mem_rank "
+                "ON memories(score DESC, importance DESC, created_at DESC)"
+            )
+            # The LIKE backstop of the BM25 channel runs on **every**
+            # hybrid recall and orders by (importance, created_at) --
+            # a second order, so it needs its own index to stay off
+            # the temporary B-tree as well.
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mem_imp_rank "
+                "ON memories(importance DESC, created_at DESC)"
+            )
+            # The wiki and the entity branches of a recall order their
+            # rows too, and both tables are small enough that the
+            # index costs nothing to maintain.
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wiki_rank "
+                "ON wiki_pages(importance DESC, updated_at DESC)"
+            )
+            c.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entities_rank "
+                "ON entities(weight DESC, mention_count DESC)"
+            )
 
             # One-shot FTS5 tokenizer migration. ``CREATE VIRTUAL TABLE
             # IF NOT EXISTS`` will *not* rebuild an existing FTS5 table
@@ -1631,8 +1664,10 @@ class MemoryStore:
     ) -> StoredSession:
         import json
 
-        started = started_at or time.time()
-        ended = ended_at
+        # Audit 2026-12-21 (loop-memory 0.4.28): epoch seconds, like
+        # every other timestamp in the store.
+        started = normalise_epoch(started_at) or time.time()
+        ended = normalise_epoch(ended_at)
         with self._conn() as c:
             row = c.execute(
                 "SELECT id FROM sessions WHERE source=? AND external_id IS ?",
@@ -2074,8 +2109,17 @@ class MemoryStore:
         # one rule on every surface*".
         agent_id = _normalise_namespace(agent_id)
         user_id = _normalise_namespace(user_id)
-        ts = created_at or now
-        uts = updated_at or ts
+        # Audit 2026-12-21 (loop-memory 0.4.28): the timestamps a
+        # caller sets are normalised to epoch **seconds** here, at the
+        # one choke point every write passes through.  A caller that
+        # passed milliseconds (``Date.now()``) used to store a row a
+        # thousand times too far in the future: it sorted to the front
+        # of every ordering and won the ``latest_only`` fold even when
+        # it was older in reality.
+        ts = normalise_epoch(created_at) or now
+        uts = normalise_epoch(updated_at) or ts
+        valid_at = normalise_epoch(valid_at)
+        invalid_at = normalise_epoch(invalid_at)
         tags_json = json.dumps(tags or [])
         score = self.compute_score(importance, ts, now)
         with self._conn() as c:
@@ -3695,7 +3739,7 @@ class MemoryStore:
 
             front = "---\n" + "\n".join(frontmatter_lines) + "\n---\n\n"
             out_path = pages_dir / f"{slug}.md"
-            out_path.write_text(front + body_md, encoding="utf-8")
+            write_text_atomic(out_path, front + body_md)
             emitted.append({
                 "slug": slug,
                 "path": str(out_path),
@@ -3730,9 +3774,7 @@ class MemoryStore:
                 f"{e['scope']} | {e['generated_at']} |"
             )
         index_lines.append("")
-        (out_root / "index.md").write_text(
-            "\n".join(index_lines), encoding="utf-8"
-        )
+        write_text_atomic(out_root / "index.md", "\n".join(index_lines))
 
         return {
             "out_dir": str(out_root),

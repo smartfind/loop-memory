@@ -916,6 +916,97 @@ route was clamped (1..500 since 0.4.26). Both now clamp the limit
 and report the limit that was actually applied as `applied_limit`,
 so a short answer can be told from a truncated one.
 
+## A fact keeps its sign, a timestamp keeps its unit (audit 2026-12-21, loop-memory 0.4.28)
+
+Four defects, one theme: *the characters that decide which question a
+row answers must survive; the unit a timestamp is written in must not
+decide which row is newer; a file must not be written through
+someone else's link; and a page must not sort the whole table.*
+
+### The claim signature keeps what the tokenizer throws away
+
+The near-duplicate fold decides that two rows state the same fact by
+comparing their **claim signatures** — the comparison operators and
+the numbers they contain (audit 2026-12-07, loop-memory 0.4.25).
+The numbers were read without their sign, so
+
+```
+"the retry budget is -1 when the queue is empty"
+"the retry budget is 1 when the queue is empty"
+```
+
+had the **same** signature, the fold kept only the newer one, and the
+agent was told the opposite value. The recall tokenizer drops the
+sign (it has no notion of punctuation), so the signature has to carry
+it:
+
+| helper | what it carries |
+| --- | --- |
+| `comparison_operators(text)` | `>=` `<=` `!=` `=` `<` `>` (0.4.25) |
+| `numeric_literals(text)` | the numbers **with their sign** (0.4.28) |
+| `long_options(text)` | the long options, `--verbose` is not `verbose` (0.4.28) |
+
+A sign counts only when it is attached to the digits and not
+preceded by a word character, so "version-2" contributes the number 2
+and "a - 1" contributes 1.
+
+### One unit, whatever the caller passes
+
+The timestamps a caller sets are taken at face value, so a caller
+that passed milliseconds — the JavaScript `Date.now()` reflex —
+stored a row a thousand times too far in the future. It sorted to the
+front of every ordering, **won** the `latest_only` fold even when it
+was older in reality, and lived a thousand times longer than its TTL
+asked for.
+
+The unit is normalised once, at the write boundary
+(`loop_memory/storage/epochs.py`): a value that cannot be epoch
+seconds is divided down until it can be, at most three steps. The
+threshold is `1e11` — the year 5138 in seconds, 1973 in
+milliseconds — so a far-future date in seconds is untouched.
+
+### A bundle is not written through someone else's link
+
+Both exporters wrote their files with `open(path, "w")`, and `open()`
+**follows a symlink**. The bundle is written at predictable names
+(`MEMORY.md`, `index.md`, `pages/<slug>.md`), so a symlink planted at
+one of them received the content and the export wrote wherever the
+link pointed.
+
+`loop_memory/storage/atomic_write.py` writes through an unpredictable
+temporary file in the same directory and then `os.replace()`s it into
+place: `os.replace` **replaces** the destination path (a symlink
+there is removed, not followed), the file appears whole or not at
+all, and the temporary name is created with `O_EXCL` and mode `0666`
+so the umask still decides the permissions.
+
+### A page does not sort the whole table
+
+The recall orders by `(score, importance, created_at)` and the LIKE
+backstop by `(importance, created_at)`. With only single-column
+indexes SQLite had no index to answer either order, so **every**
+recall sorted **every matching row** into a temporary B-tree — on
+disk, for every call:
+
+```
+SCAN m
+USE TEMP B-TREE FOR ORDER BY
+```
+
+Four composite indexes (`idx_mem_rank`, `idx_mem_imp_rank`,
+`idx_wiki_rank`, `idx_entities_rank`) answer the four orders
+directly, so the recall walks the index and stops at the limit. On the
+live store the common query went from 2.7 ms to 0.2 ms and the hybrid
+recall from 9.2 ms to 8.0 ms; the point is not the milliseconds today
+but the **disk spill**, which grows with the store.
+
+The plans of the *other* hot queries (the list, the cursor, the slot
+lookup, the signal and mention joins) were checked against the new
+indexes and are unchanged — the hazard upstream ran into (#8155:
+"once the database had planner statistics, that check read whole
+tables") does not apply here, because Loop Memory never runs
+`ANALYZE`.
+
 ## Request lifecycle
 
 ```mermaid
@@ -950,8 +1041,19 @@ sequenceDiagram
 
 ## Testing
 
-- **1257 tests across 87 files** (1257 passed / 4 skipped; all run via
+- **1283 tests across 88 files** (1283 passed / 4 skipped; all run via
   `pytest -q`), pinned by:
+  - 26 new in 0.4.28 -- `tests/test_claims_epochs_and_exports_2026_12_27.py`.
+    **13 of them fail against 0.4.27**, so they pin the defects rather
+    than the implementation: the claim signature (the sign, the long
+    option, a hyphenated word that is not a negative number), the fold
+    end to end (opposite signed numbers stay apart, the 0.4.25
+    operator rule and the plain paraphrase fold still behave), the
+    export symlinks (both exporters, the page files, the atomic
+    replacement, no leftover temporary file), the epoch unit (seconds,
+    milliseconds, microseconds, nanoseconds, the fold and the cursor
+    order, the session timestamps) and the recall plans (no temp
+    B-tree, the rank indexes).
   - 28 new in 0.4.27 -- `tests/test_redaction_and_sqlite_compat_2026_12_21.py`.
     **13 of them fail against 0.4.26**, so they pin the defects rather
     than the implementation: the redaction helpers, the public routes

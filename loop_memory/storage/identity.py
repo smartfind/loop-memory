@@ -46,9 +46,18 @@ from typing import Iterable
 # ">" followed by "=".
 _OPERATOR_RE = re.compile(r">=|<=|==|!=|<>|=|>|<")
 
-# Numeric literals: integers and decimals, no sign (the sign is
-# carried by the comparison operator when it matters).
-_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+# Numeric literals: integers and decimals **with their sign**.  The
+# sign carries the claim ("the budget is -1" and "the budget is 1" are
+# different facts), and the recall tokenizer drops it -- it has no
+# notion of punctuation.  The sign is only part of the number when it
+# is attached to the digits and not preceded by a word character, so
+# "version-2" contributes the number 2 and "a - 1" contributes 1.
+_NUMBER_RE = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?")
+
+# A long option ("--verbose") is not the word "verbose".  The recall
+# tokenizer drops the dashes, so the two look alike; the signature
+# keeps them apart.
+_LONG_OPTION_RE = re.compile(r"(?<![\w-])--[A-Za-z][\w-]*")
 
 # Spellings that mean the same operator.
 _OPERATOR_ALIASES = {
@@ -73,7 +82,14 @@ def numeric_literals(text: str) -> tuple[str, ...]:
     """Every numeric literal in *text*, normalised and sorted.
 
     ``5`` and ``5.0`` are the same number and normalise to the same
-    token; ``007`` normalises to ``7``.
+    token; ``007`` normalises to ``7``.  The **sign is kept**: ``-1``
+    and ``1`` are different numbers and therefore different claims.
+
+    Audit 2026-12-21 (loop-memory 0.4.28): the sign used to be
+    dropped, so "the retry budget is -1" and "the retry budget is 1"
+    had the *same* claim signature and the near-duplicate fold kept
+    only the newer one -- the agent asked about the budget and was told
+    the opposite value, with nothing to notice.
     """
     if not text:
         return ()
@@ -89,17 +105,40 @@ def numeric_literals(text: str) -> tuple[str, ...]:
     return tuple(sorted(out))
 
 
+def long_options(text: str) -> tuple[str, ...]:
+    """Every long option (``--verbose``) in *text*, normalised and sorted.
+
+    A long option is not the word it contains: "--verbose" is a CLI
+    flag and "verbose" is an adjective, and the recall tokenizer drops
+    the dashes that tell them apart.
+    """
+    if not text:
+        return ()
+    return tuple(sorted(set(_LONG_OPTION_RE.findall(text))))
+
+
 def claim_signature(text: str) -> tuple[str, ...]:
     """The identity key of *text*.
 
     Two rows may only be folded into one fact when their signatures
-    are equal.  A different comparison operator (``>`` vs ``<``) or a
-    different number (``0`` vs ``5``) means the rows make different
-    claims, so they are never near-duplicates of each other.
+    are equal.  A different comparison operator (``>`` vs ``<``), a
+    different number (``0`` vs ``5``, ``-1`` vs ``1``) or a long
+    option (``--verbose`` vs ``verbose``) means the rows make
+    different claims, so they are never near-duplicates of each other.
+
+    Every part of the signature is something the **recall tokenizer
+    throws away**: the operators, the sign of a number and the dashes
+    of an option.  Those are exactly the characters that decide which
+    question a row answers.
     """
     ops = comparison_operators(text)
     nums = numeric_literals(text)
-    return tuple(f"op:{op}" for op in ops) + tuple(f"num:{num}" for num in nums)
+    opts = long_options(text)
+    return (
+        tuple(f"op:{op}" for op in ops)
+        + tuple(f"num:{num}" for num in nums)
+        + tuple(f"opt:{opt}" for opt in opts)
+    )
 
 
 def identity_tokens(text: str, base_tokens: Iterable[str] | None = None) -> set[str]:
